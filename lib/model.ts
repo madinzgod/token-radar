@@ -167,13 +167,17 @@ export function isProductAboveFloor(p: ProtocolRecord, floorUsd: number): boolea
 // ---------------------------------------------------------------------------
 
 /** The model's own label, shown on the dashboard's methodology panel. */
-export const MODEL_VERSION = 'accrued-launch-value/1';
+export const MODEL_VERSION = 'accrued-launch-value/3-hardened';
 
 /**
- * What a launched token in each category has historically been worth against the TVL behind it,
- * as one multiple. A chain's token is the network's own asset, so it carries the richest multiple;
- * a canonical bridge is infrastructure a chain runs, so it carries the thinnest. Any category the
- * table does not name takes DEFAULT_CATEGORY_MULTIPLE.
+ * The prior table: what a launched token in each category was worth against the TVL behind it in
+ * earlier snapshots, as one multiple. The model does not apply this table directly: each
+ * category's working multiple is calibrated from the snapshot's own live protocols (see
+ * calibrateCategories below), and this table is the prior the calibration shrinks toward — the
+ * thinner a category's live sample, the harder it shrinks — and the whole answer when a category
+ * has no live sample at all. A chain's token is the network's own asset, so it carries the
+ * richest prior; a canonical bridge is infrastructure a chain runs, so it carries the thinnest.
+ * Any category the table does not name takes DEFAULT_CATEGORY_MULTIPLE as its prior.
  */
 export const CATEGORY_MULTIPLES: Record<string, number> = {
   Chain: 0.4,
@@ -229,6 +233,168 @@ export const CATEGORY_MULTIPLES: Record<string, number> = {
 };
 export const DEFAULT_CATEGORY_MULTIPLE = 0.2;
 
+/**
+ * The shrinkage strength of the calibration at a thick sample: a category's live sample counts
+ * as n votes against this many prior votes. The thinner the sample, the more prior votes it must
+ * outvote — see priorWeightFor — so this is the floor of the prior's weight, reached as n grows.
+ */
+export const CALIBRATION_PRIOR_WEIGHT = 8;
+/**
+ * Before any median is taken, every live protocol's market-cap/TVL ratio is capped at this
+ * percentile of the whole live pool (winsorised), so one extreme ratio can set neither a
+ * category's median nor, through it, the board's prices.
+ */
+export const CALIBRATION_RATIO_CAP_PERCENTILE = 90;
+/** A calibrated multiple is held inside this band, whatever the live ratios say. */
+export const CALIBRATION_MIN_MULTIPLE = 0.05;
+export const CALIBRATION_MAX_MULTIPLE = 0.6;
+
+/** One category's calibrated multiple, and the snapshot evidence behind it. */
+export interface CategoryCalibration {
+  /** The multiple the model applies: the capped realised median shrunk toward the prior table, clamped. */
+  multiple: number;
+  /**
+   * The median market-cap/TVL of the category's live protocols in this snapshot, after every
+   * ratio in the pool was capped at the pool's cap percentile, or null when it has none.
+   */
+  realised_median: number | null;
+  /** How many live protocols in this snapshot carry a market cap and a TVL to take the ratio from. */
+  samples: number;
+}
+
+/** The calibration of every category, computed from one snapshot and published on the dashboard. */
+export interface Calibration {
+  /** One line stating how the multiples were derived, shown on the methodology page. */
+  method: string;
+  /** The cap every live ratio was winsorised at: the stated percentile of the whole live pool, or null when the pool is empty. */
+  ratio_cap: number | null;
+  /** Every named category: the prior table's, the live set's, and any extras the caller names. */
+  by_category: Record<string, CategoryCalibration>;
+  /** Protocols that record no category: calibrated from the whole live set at once. */
+  uncategorised: CategoryCalibration;
+}
+
+/** The middle of a set of ratios: the average of the two middles when the count is even. */
+function medianOf(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** A percentile of a set of ratios, linearly interpolated between the two nearest ranks. */
+function percentileOf(values: number[], percentile: number): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = (percentile / 100) * (sorted.length - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  return lo === hi ? sorted[lo]! : sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (rank - lo);
+}
+
+/**
+ * How many votes the prior counts against a live sample of n: 8·(n+2)/(n+1). A single live
+ * protocol must outvote twelve prior votes, two must outvote ten and two-thirds, three ten —
+ * and the weight eases back to eight as the sample grows, so a thick category is barely held
+ * while a thin one cannot be carried by its few observations alone.
+ */
+export function priorWeightFor(samples: number): number {
+  return (CALIBRATION_PRIOR_WEIGHT * (samples + 2)) / (samples + 1);
+}
+
+/** A multiple shrunk from a capped realised median toward its prior, then held in the band and rounded for publication. */
+function shrunkMultiple(realised: number, samples: number, prior: number): number {
+  const weight = priorWeightFor(samples);
+  const raw = (samples * realised + weight * prior) / (samples + weight);
+  return round4(Math.min(CALIBRATION_MAX_MULTIPLE, Math.max(CALIBRATION_MIN_MULTIPLE, raw)));
+}
+
+/**
+ * The category multiples, calibrated from the snapshot itself — and hardened against the thin
+ * samples a snapshot can carry. For every category, the live protocols — the ones that record a
+ * token, with a market cap above zero and a TVL to divide it by — give a realised market-cap/TVL
+ * ratio. Two guards run before any multiple is struck. First, every ratio in the pool is capped
+ * at the pool's own 90th percentile (winsorised): on this snapshot that cap is a small multiple,
+ * while the largest raw ratio runs into the hundreds, so no single protocol's ratio can set a
+ * category's median at an extreme the rest of the market never reached. Second, the category's
+ * multiple is the median of its capped ratios shrunk toward the prior table, and the thinner the
+ * sample the more prior votes it must outvote — twelve against a single live protocol, easing
+ * to eight as the sample grows (priorWeightFor) — then held inside [0.05, 0.60]. A category with
+ * no live sample keeps its prior. Protocols with no category recorded are calibrated from the
+ * whole live set the same way. No figure enters here that is not in the snapshot: the cap, the
+ * medians and the counts are published beside the multiples.
+ */
+export function calibrateCategories(
+  snapshot: SnapshotData,
+  extraCategories: Iterable<string> = [],
+): Calibration {
+  const liveRatios = new Map<string, number[]>();
+  const allRatios: number[] = [];
+  for (const p of snapshot.protocols) {
+    if (!recordsToken(p) || p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
+    const ratio = p.mcap_usd / p.tvl_usd;
+    allRatios.push(ratio);
+    if (p.category !== null) {
+      const list = liveRatios.get(p.category);
+      if (list) list.push(ratio);
+      else liveRatios.set(p.category, [ratio]);
+    }
+  }
+  // The winsorising cap: the stated percentile of the whole live pool, applied to every ratio
+  // before any median is taken — per category and for the uncategorised pool alike.
+  const ratioCap =
+    allRatios.length === 0 ? null : percentileOf(allRatios, CALIBRATION_RATIO_CAP_PERCENTILE);
+  const capped = (ratios: number[]): number[] =>
+    ratioCap === null ? ratios : ratios.map((r) => Math.min(r, ratioCap));
+  const names = new Set<string>([
+    ...Object.keys(CATEGORY_MULTIPLES),
+    ...liveRatios.keys(),
+    ...extraCategories,
+  ]);
+  const byCategory: Record<string, CategoryCalibration> = {};
+  for (const name of [...names].sort()) {
+    const ratios = capped(liveRatios.get(name) ?? []);
+    const prior = CATEGORY_MULTIPLES[name] ?? DEFAULT_CATEGORY_MULTIPLE;
+    if (ratios.length === 0) {
+      byCategory[name] = { multiple: prior, realised_median: null, samples: 0 };
+    } else {
+      const median = medianOf(ratios);
+      byCategory[name] = {
+        multiple: shrunkMultiple(median, ratios.length, prior),
+        realised_median: round4(median),
+        samples: ratios.length,
+      };
+    }
+  }
+  let uncategorised: CategoryCalibration;
+  if (allRatios.length === 0) {
+    uncategorised = { multiple: DEFAULT_CATEGORY_MULTIPLE, realised_median: null, samples: 0 };
+  } else {
+    const median = medianOf(capped(allRatios));
+    uncategorised = {
+      multiple: shrunkMultiple(median, allRatios.length, DEFAULT_CATEGORY_MULTIPLE),
+      realised_median: round4(median),
+      samples: allRatios.length,
+    };
+  }
+  return {
+    method:
+      'Calibrated from this snapshot, with two guards against thin samples: every live protocol’s market cap / TVL ' +
+      `is first capped at the live pool’s ${CALIBRATION_RATIO_CAP_PERCENTILE}th percentile (×${ratioCap === null ? '—' : round4(ratioCap)} ` +
+      'on this snapshot), so no single ratio sets a price; each category’s multiple is then the median of its capped ' +
+      'ratios, shrunk toward the prior table — the thinner the sample, the more prior votes it must outvote (twelve ' +
+      'against one live protocol, easing to eight as the sample grows) — and held within 0.05–0.60; a category with ' +
+      'no live protocol in the snapshot keeps its prior.',
+    ratio_cap: ratioCap === null ? null : round4(ratioCap),
+    by_category: byCategory,
+    uncategorised,
+  };
+}
+
+/** The multiple one category is scored with under a calibration. */
+export function multipleFor(category: string | null, calibration: Calibration): number {
+  if (category === null) return calibration.uncategorised.multiple;
+  return calibration.by_category[category]?.multiple ?? DEFAULT_CATEGORY_MULTIPLE;
+}
+
 /** Seven-day TVL change is clamped to this band before it moves the value. */
 export const MOMENTUM_FLOOR_PCT = -50;
 export const MOMENTUM_CAP_PCT = 100;
@@ -268,8 +434,12 @@ export interface ValueBreakdown {
 }
 
 /** One protocol's implied value and the breakdown behind it, under the stated model. */
-export function impliedValueOf(p: ProtocolRecord, asOf: string): { implied: number; breakdown: ValueBreakdown } {
-  const categoryMultiple = CATEGORY_MULTIPLES[p.category ?? ''] ?? DEFAULT_CATEGORY_MULTIPLE;
+export function impliedValueOf(
+  p: ProtocolRecord,
+  asOf: string,
+  calibration: Calibration,
+): { implied: number; breakdown: ValueBreakdown } {
+  const categoryMultiple = multipleFor(p.category, calibration);
   const clamped =
     p.change_7d === null ? null : Math.min(MOMENTUM_CAP_PCT, Math.max(MOMENTUM_FLOOR_PCT, p.change_7d));
   const momentumMult = clamped === null ? 1 : 1 + (clamped / 100) * MOMENTUM_WEIGHT;
@@ -295,6 +465,23 @@ export function impliedValueOf(p: ProtocolRecord, asOf: string): { implied: numb
 }
 
 const round4 = (n: number): number => Math.round(n * 10_000) / 10_000;
+
+/**
+ * One row's caution flags, each read off the row's own figures and nothing else: a steep
+ * reported fall, an unreported 7-day change (which the model otherwise treats as flat without
+ * saying so), an assumed age (the snapshot reports no listing date, so tenure runs on the
+ * assumption), a single chain of reach, and a short time under tracking. A flag never asserts
+ * anything the snapshot does not contain.
+ */
+export function flagsFor(p: ProtocolRecord, breakdown: ValueBreakdown): string[] {
+  const flags: string[] = [];
+  if (p.change_7d !== null && p.change_7d <= -20) flags.push('falling fast');
+  if (p.change_7d === null) flags.push('7d change unreported');
+  if (p.listed_at === null) flags.push('age assumed');
+  if (p.chains.length <= 1) flags.push('single chain');
+  if (breakdown.age_days !== null && breakdown.age_days < 180) flags.push('newly tracked');
+  return flags;
+}
 
 // ---------------------------------------------------------------------------
 // The signal score: how hot a protocol runs, ignoring its size.
@@ -625,6 +812,7 @@ export interface BoardRow {
   implied_value_usd: number;
   signal_score: number;
   breakdown: ValueBreakdown;
+  flags: string[];
   farm_steps: string[];
   farm_summary: FarmSummary;
 }
@@ -650,6 +838,7 @@ export interface DashboardData {
   model: {
     category_multiples: Record<string, number>;
     default_category_multiple: number;
+    calibration: Calibration;
     momentum_weight: number;
     momentum_floor_pct: number;
     momentum_cap_pct: number;
@@ -657,6 +846,8 @@ export interface DashboardData {
     tenure_high: number;
     tenure_full_days: number;
     reach_per_chain: number;
+    reach_max_extra: number;
+    unknown_age_days: number;
   };
   counts: { scanned: number; ranked: number; watchlist: number; watchlist_covered: number; live: number; set_aside: number };
   rows: BoardRow[];
@@ -673,8 +864,15 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
     (p) => isRankable(p) && (watch.has(p.slug) || !isProductAboveFloor(p, snapshot.floor_usd)),
   );
 
+  // The multiples are calibrated from this snapshot before anything is scored, and the ranked
+  // universe's own categories are named as extras so every board row's category is covered.
+  const calibration = calibrateCategories(
+    snapshot,
+    universe.map((p) => p.category).filter((c): c is string => c !== null),
+  );
+
   const scored = universe.map((p) => {
-    const { implied, breakdown } = impliedValueOf(p, snapshot.as_of);
+    const { implied, breakdown } = impliedValueOf(p, snapshot.as_of, calibration);
     return { p, implied, breakdown };
   });
 
@@ -714,6 +912,7 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
       implied_value_usd: s.implied,
       signal_score: s.signal,
       breakdown: s.breakdown,
+      flags: flagsFor(s.p, s.breakdown),
       farm_steps: plan.steps,
       farm_summary: plan.summary,
     };
@@ -740,8 +939,11 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
     floor_usd: snapshot.floor_usd,
     model_version: MODEL_VERSION,
     model: {
-      category_multiples: CATEGORY_MULTIPLES,
+      category_multiples: Object.fromEntries(
+        Object.entries(calibration.by_category).map(([name, c]) => [name, c.multiple]),
+      ),
       default_category_multiple: DEFAULT_CATEGORY_MULTIPLE,
+      calibration,
       momentum_weight: MOMENTUM_WEIGHT,
       momentum_floor_pct: MOMENTUM_FLOOR_PCT,
       momentum_cap_pct: MOMENTUM_CAP_PCT,
@@ -749,6 +951,8 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
       tenure_high: TENURE_HIGH,
       tenure_full_days: TENURE_FULL_DAYS,
       reach_per_chain: REACH_PER_CHAIN,
+      reach_max_extra: REACH_MAX_EXTRA,
+      unknown_age_days: UNKNOWN_AGE_DAYS,
     },
     counts: {
       scanned: snapshot.protocols.length,

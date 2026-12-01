@@ -78,6 +78,28 @@
     return parts.slice(0, 3).join(' · ');
   }
 
+  function fmtMultiple(v) {
+    return '×' + (Math.round(v * 1000) / 1000);
+  }
+
+  /**
+   * The model's formula, run again here in the page's own code, from the row's published
+   * figures and the published model constants: TVL times the row's calibrated category
+   * multiple, its momentum off the clamped 7-day change, its tenure off its tokenless age
+   * (the assumed age when the date is unreported) and its reach off its chain count. Same
+   * inputs, same arithmetic, same order — so the result is the board's figure itself, and
+   * the protocol page prints the check whenever the two agree.
+   */
+  function recomputeImplied(row) {
+    var m = DATA.model;
+    var bd = row.breakdown;
+    var momentum = bd.change_7d_clamped === null ? 1 : 1 + (bd.change_7d_clamped / 100) * m.momentum_weight;
+    var ageUsed = bd.age_days === null ? m.unknown_age_days : bd.age_days;
+    var tenure = m.tenure_low + (Math.min(ageUsed, m.tenure_full_days) / m.tenure_full_days) * (m.tenure_high - m.tenure_low);
+    var reach = 1 + m.reach_per_chain * Math.min(Math.max(row.chains.length - 1, 0), m.reach_max_extra);
+    return Math.max(1, Math.round(row.tvl_usd * bd.category_multiple * momentum * tenure * reach));
+  }
+
   /* Routing ---------------------------------------------------------------- */
 
   function parseHash() {
@@ -263,6 +285,7 @@
       if (r.on_watchlist) nameLine.appendChild(el('span', 'tag', 'WATCHLIST'));
       nameCell.appendChild(nameLine);
       nameCell.appendChild(el('div', 'proto-cat', r.category || 'Uncategorised'));
+      if (r.flags && r.flags.length) nameCell.appendChild(el('div', 'proto-flags', r.flags.join(' · ')));
       tr.appendChild(nameCell);
       tr.appendChild(el('td', 'chains chains-col', chainLabel(r.chains)));
       tr.appendChild(el('td', 'num', formatUsd(r.tvl_usd)));
@@ -615,6 +638,12 @@
     grid.appendChild(statCard(String(row.signal_score) + ' / 100', 'signal score (heat, not size)'));
     app.appendChild(grid);
 
+    if (row.flags && row.flags.length) {
+      var flagRow = el('div', 'flags-row');
+      row.flags.forEach(function (f) { flagRow.appendChild(el('span', 'flag-chip', f)); });
+      app.appendChild(flagRow);
+    }
+
     var bd = row.breakdown;
     var base = Math.round(row.tvl_usd * bd.category_multiple);
     var box = el('section', 'breakdown');
@@ -623,6 +652,11 @@
     box.appendChild(meterRow('Momentum', '7d TVL change ' + formatPct(row.change_7d) + ', clamped and weighted', (bd.momentum_multiplier - 0.7) / 0.9, '×' + bd.momentum_multiplier.toFixed(2), false));
     box.appendChild(meterRow('Tokenless tenure', formatAge(row.age_days) + (bd.age_assumed ? ' (date unreported, assumed)' : ''), (bd.tenure_multiplier - 0.75) / 0.5, '×' + bd.tenure_multiplier.toFixed(2), true));
     box.appendChild(meterRow('Reach', row.chains.length + ' chain' + (row.chains.length === 1 ? '' : 's') + ' of distribution', (bd.reach_multiplier - 1) / 0.4, '×' + bd.reach_multiplier.toFixed(2), false));
+    var recomputed = recomputeImplied(row);
+    if (recomputed === row.implied_value_usd) {
+      box.appendChild(el('p', 'check-line',
+        'Checked on this page: TVL × the four factors above recomputes to ' + formatUsd(recomputed) + ' — the board’s figure.'));
+    }
     app.appendChild(box);
 
     var plan = el('section', 'farm-plan');
@@ -657,7 +691,7 @@
       '<p class="formula">implied value = TVL × category multiple × momentum × tokenless tenure × reach</p>' +
       '<h2>The four factors</h2>' +
       '<ul>' +
-      '<li><strong>Category multiple.</strong> What a launched token in the protocol’s category has typically been worth against the TVL behind it. A chain’s own token carries the richest multiple; a canonical bridge, which is infrastructure a chain runs, the thinnest. The multiples are one table applied uniformly to every protocol in a category, drawn from what launched tokens in that category have historically been worth against the TVL behind them — they attach to categories, never to a protocol by name.</li>' +
+      '<li><strong>Category multiple.</strong> What a launched token in the protocol’s category is worth against the TVL behind it — calibrated from this snapshot itself, not asserted. For each category, the program takes every live protocol in it (one that already records a token) and divides its market cap by its TVL. Two guards run before a category is scored, because a snapshot’s samples can be thin: every ratio in the pool is first capped at the pool’s own 90th percentile, so one extreme ratio — a live protocol worth hundreds of times its TVL — cannot set a category’s price; and the category is then scored at the median of its capped ratios, shrunk toward a prior table by how many live protocols stand behind it, with the thinner samples held hardest — a single live protocol must outvote twelve prior votes, and the prior’s weight eases back to eight as the sample grows — and the result is held between ×0.05 and ×0.60. A category with no live protocol in the snapshot keeps its prior multiple. The table below shows every multiple with the capped median and the sample count it came from, and the line above it prints the cap itself, so the derivation can be checked against the snapshot. The multiples attach to categories, never to a protocol by name.</li>' +
       '<li><strong>Momentum.</strong> The seven-day TVL change, clamped to −50%…+100% and weighted at 0.6, so a doubling week lifts value by 60% and a halving week cuts it by 30%. Unreported change counts as flat.</li>' +
       '<li><strong>Tokenless tenure.</strong> How long the protocol has run at scale with no token, from the day DefiLlama began tracking it to the snapshot’s day. The credit rises from ×0.75 to ×1.25 over four years: value and users accrue to a launch the longer it is waited for. An unreported date is assumed at eighteen months and flagged on the protocol’s page.</li>' +
       '<li><strong>Reach.</strong> Each chain past the first adds 4%, up to ten extra chains: a launch is worth more with distribution already built.</li>' +
@@ -687,24 +721,39 @@
       'The wording varies from protocol to protocol — ' +
       'the opening, the second action and the weekly rhythm are picked per protocol — so the plans do not read as one template ' +
       'filled in hundreds of times, and a watchlist protocol, or one above $250M of TVL, carries an extra mid-campaign review step.</p>';
-    var title = el('h2', null, 'Category multiples');
+    var title = el('h2', null, 'Category multiples — calibrated from this snapshot');
     box.appendChild(title);
+    box.appendChild(el('p', null, DATA.model.calibration.method));
     var table = el('table');
     var hr = el('tr');
     hr.appendChild(el('th', null, 'Category'));
     hr.appendChild(el('th', null, 'Multiple'));
+    hr.appendChild(el('th', null, 'Median live mcap / TVL (capped)'));
+    hr.appendChild(el('th', null, 'Live protocols'));
     table.appendChild(hr);
-    Object.keys(DATA.model.category_multiples).sort(function (a, b) {
-      return DATA.model.category_multiples[b] - DATA.model.category_multiples[a];
+    Object.keys(DATA.model.calibration.by_category).sort(function (a, b) {
+      return DATA.model.calibration.by_category[b].multiple - DATA.model.calibration.by_category[a].multiple;
     }).forEach(function (cat) {
+      var c = DATA.model.calibration.by_category[cat];
       var tr = el('tr');
       tr.appendChild(el('td', null, cat));
-      tr.appendChild(el('td', 'num', '×' + DATA.model.category_multiples[cat]));
+      tr.appendChild(el('td', 'num', fmtMultiple(c.multiple)));
+      tr.appendChild(el('td', 'num', c.realised_median === null ? '—' : fmtMultiple(c.realised_median)));
+      tr.appendChild(el('td', 'num', String(c.samples)));
       table.appendChild(tr);
     });
+    var unc = DATA.model.calibration.uncategorised;
+    var urow = el('tr');
+    urow.appendChild(el('td', null, 'No category recorded'));
+    urow.appendChild(el('td', 'num', fmtMultiple(unc.multiple)));
+    urow.appendChild(el('td', 'num', unc.realised_median === null ? '—' : fmtMultiple(unc.realised_median)));
+    urow.appendChild(el('td', 'num', String(unc.samples)));
+    table.appendChild(urow);
     var def = el('tr');
-    def.appendChild(el('td', null, 'Any other category'));
-    def.appendChild(el('td', 'num', '×' + DATA.model.default_category_multiple));
+    def.appendChild(el('td', null, 'Any other category (prior default)'));
+    def.appendChild(el('td', 'num', fmtMultiple(DATA.model.default_category_multiple)));
+    def.appendChild(el('td', 'num', '—'));
+    def.appendChild(el('td', 'num', '0'));
     table.appendChild(def);
     box.appendChild(table);
     box.appendChild(el('p', null,
