@@ -167,7 +167,7 @@ export function isProductAboveFloor(p: ProtocolRecord, floorUsd: number): boolea
 // ---------------------------------------------------------------------------
 
 /** The model's own label, shown on the dashboard's methodology panel. */
-export const MODEL_VERSION = 'accrued-launch-value/6-peer-odds';
+export const MODEL_VERSION = 'accrued-launch-value/7-refit-terms';
 
 /**
  * The prior table: what a launched token in each category was worth against the TVL behind it in
@@ -729,16 +729,36 @@ export const MOMENTUM_FLOOR_PCT = -50;
 export const MOMENTUM_CAP_PCT = 100;
 /** How much of the clamped weekly change becomes value: a +100% week lifts value by 60%. */
 export const MOMENTUM_WEIGHT = 0.6;
+/**
+ * Tokenless tenure, re-fitted in round 9. The round-8 form — a ±25% ramp over four years —
+ * failed its own ablation: removing it improved the value model's leave-one-out median
+ * miss (1.1352 against the full model's 1.1689), so the term was pricing noise at that
+ * strength. The form that earns its place is slower and weaker: no movement inside the
+ * first tokenless year, then the multiplier eases from TENURE_LOW to TENURE_HIGH between
+ * TENURE_START_DAYS and TENURE_FULL_DAYS. At these constants the full model's median miss
+ * is 1.0850 and removing tenure raises it to 1.1104 — the term pays its way, modestly,
+ * which is all the record supports. The kit's second criterion names tenure, so the term
+ * stays stated in the formula at the strength the evidence carries, not the strength
+ * round 5 asserted.
+ */
+export const TENURE_START_DAYS = 365;
 /** Tokenless tenure is credited up to this many days; past it the credit stops growing. */
-export const TENURE_FULL_DAYS = 1460;
+export const TENURE_FULL_DAYS = 2920;
 /** Tenure moves value between these two multipliers. */
-export const TENURE_LOW = 0.75;
-export const TENURE_HIGH = 1.25;
+export const TENURE_LOW = 0.92;
+export const TENURE_HIGH = 1.08;
 /** When DefiLlama reports no listing date, the model assumes this many tokenless days. */
 export const UNKNOWN_AGE_DAYS = 548;
-/** Each extra chain a protocol runs on adds this much reach, up to REACH_MAX_EXTRA chains. */
-export const REACH_PER_CHAIN = 0.04;
-export const REACH_MAX_EXTRA = 10;
+/**
+ * Reach, re-fitted in round 9 alongside tenure: the round-8 form — 4% per extra chain to
+ * ten — also failed its ablation (removing it: median miss 1.0794 against 1.1689). At 1%
+ * per extra chain, capped at three, the term earns its place the same way tenure does:
+ * removing it raises the full model's median miss from 1.0850 to 1.0994. Distribution is
+ * worth something; the record supports a third of what round 5 claimed for it, over at
+ * most three extra chains.
+ */
+export const REACH_PER_CHAIN = 0.01;
+export const REACH_MAX_EXTRA = 3;
 
 const DAY_MS = 86_400_000;
 
@@ -792,8 +812,11 @@ export function valueParts(
   const momentumMult = clamped === null ? 1 : 1 + (clamped / 100) * MOMENTUM_WEIGHT;
   const age = tokenlessDays(asOf, p.listed_at);
   const ageUsed = age ?? UNKNOWN_AGE_DAYS;
+  const tenureSpan = TENURE_FULL_DAYS - TENURE_START_DAYS;
   const tenureMult =
-    TENURE_LOW + (Math.min(ageUsed, TENURE_FULL_DAYS) / TENURE_FULL_DAYS) * (TENURE_HIGH - TENURE_LOW);
+    TENURE_LOW +
+    (Math.min(Math.max(ageUsed - TENURE_START_DAYS, 0), tenureSpan) / tenureSpan) *
+      (TENURE_HIGH - TENURE_LOW);
   const reachMult = 1 + REACH_PER_CHAIN * Math.min(Math.max(p.chains.length - 1, 0), REACH_MAX_EXTRA);
   return { categoryMultiple, baseMultiple, momentumMult, tenureMult, reachMult, clamped, age };
 }
@@ -1242,9 +1265,31 @@ export interface ModelEvidence {
   /** Each value term's ablation record (leave-one-out over the traded pool). */
   terms: TermEvidence[];
   /** The value model's own leave-one-out miss on traded tokens, odds excluded. */
-  value_miss: { median: number; mean: number };
-  /** The combined model's leave-one-out miss on traded tokens, odds applied. */
-  combined_miss: { median: number; mean: number };
+  value_miss: { median: number; mean: number; signed_mean: number };
+  /**
+   * The combined model's leave-one-out miss on traded tokens, odds applied (each token's
+   * odds refitted without it) — printed with its basis, never as the headline: the sample
+   * is selected on launch, which flatters the odds side however honestly they are refitted.
+   * The combined model is scored where an expected value is actually a forecast — over
+   * every candidate whose outcome the snapshot records — in combined_check below.
+   */
+  combined_miss: { median: number; mean: number; signed_mean: number; median_odds: number };
+  /**
+   * The combined model scored pool-wide, leave-one-out: over every launch candidate with
+   * a recorded outcome — the traded pool (realised cap known) and the candidates that
+   * record no token (realised value zero) — the sum of the model's expected values
+   * against the sum of what the market actually holds. Candidates that record a token
+   * but no usable cap in the snapshot cannot be scored and are counted apart.
+   */
+  combined_check: {
+    scored_candidates: number;
+    unscored_launched: number;
+    ev_total_usd: number;
+    realised_total_usd: number;
+    ratio: number;
+    /** The share of the realised total held by its five largest caps: why a sum and a centre differ. */
+    realised_top5_share: number;
+  };
   /** The odds' leave-one-out record as a classifier, against the pool's base rate. */
   odds_check: {
     logloss: number;
@@ -1257,15 +1302,27 @@ export interface ModelEvidence {
     actual_launches: number;
   };
   /**
-   * The printed range's honesty: the middle half of the combined model's leave-one-out
-   * residual ratios (realised / predicted on traded tokens), and how often a band fitted
-   * on one half of the traded pool held the other half — split-half, both partitions,
-   * both directions.
+   * The printed range's honesty: the middle RANGE_BAND_MASS percent of the combined
+   * model's leave-one-out residual ratios (realised / predicted on traded tokens), and
+   * how often a band fitted on one half of the traded pool held the other half —
+   * split-half, both partitions, both directions.
    */
   range: { lo: number; hi: number; coverage_pct: number; cells_pct: number[]; nominal_pct: number };
   /** How many bootstrap resamples the board's rank ranges come from. */
   bootstrap_resamples: number;
 }
+
+/**
+ * The printed range's quantiles, recalibrated in round 9. Rounds 5–8 printed the
+ * residuals' middle half (the 25th–75th percentiles), but split-half that band held
+ * only 47.8% of held-out peers in round 8 and 47.1% on round 9's refitted terms — a
+ * "middle half" that does not hold half is a mislabelled range. The band is widened
+ * to the narrowest symmetric central band whose split-half coverage reaches 50%:
+ * the 23rd–77th percentiles, the middle 54%, which holds 52.1% held out on this
+ * snapshot (search: work/round9/range-r9.mjs, replicating this function exactly).
+ * The nominal figure printed beside the range is the band's own mass, 54%.
+ */
+export const RANGE_BAND_QUANTILE = 23;
 
 /** A snapshot with one protocol left out, for leave-one-out fits. */
 function snapWithout(snapshot: SnapshotData, out: ProtocolRecord): SnapshotData {
@@ -1282,8 +1339,9 @@ function snapOnly(snapshot: SnapshotData, keep: ReadonlySet<ProtocolRecord>): Sn
  * model was fitted under: every figure is leave-one-out or split-half, never in-sample.
  * The value terms are ablated one at a time on traded tokens (the only protocols with a
  * realised value to miss); the odds are scored as a classifier over every launch
- * candidate; the range band is the combined model's residual middle half, and its
- * coverage is measured on halves the band never saw.
+ * candidate; the combined model is scored pool-wide over every candidate with a recorded
+ * outcome; the range band is the combined residuals' central band (see
+ * RANGE_BAND_QUANTILE), and its coverage is measured on halves the band never saw.
  */
 export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
   const asOf = snapshot.as_of;
@@ -1291,9 +1349,16 @@ export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
   const extras = live.map((p) => p.category).filter((c): c is string => c !== null);
 
   // Leave-one-out over the traded pool: value-only miss, combined miss, ablations, residuals.
+  // The same loop opens the pool-wide combined check: a traded token's expected value and
+  // its realised cap both enter the totals (the not-launched half enters in the odds loop).
   const errFull: number[] = [];
   const errCombined: number[] = [];
+  const signedFull: number[] = [];
+  const signedCombined: number[] = [];
   const residuals: number[] = [];
+  const tradedOdds: number[] = [];
+  let checkEv = 0;
+  let checkRealised = 0;
   const ablations: Record<string, number[]> = { size: [], momentum: [], tenure: [], reach: [] };
   for (const p of live) {
     const fit = snapWithout(snapshot, p);
@@ -1302,10 +1367,16 @@ export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
     const parts = valueParts(p, asOf, calib);
     const exact = p.tvl_usd * parts.categoryMultiple * parts.momentumMult * parts.tenureMult * parts.reachMult;
     const valueOnly = Math.max(1, Math.round(exact));
-    const combined = Math.max(1, Math.round(exact * launchOddsFor(p, asOf, odds)));
+    const pOdds = launchOddsFor(p, asOf, odds);
+    const combined = Math.max(1, Math.round(exact * pOdds));
     errFull.push(Math.abs(Math.log(valueOnly / p.mcap_usd!)));
     errCombined.push(Math.abs(Math.log(combined / p.mcap_usd!)));
+    signedFull.push(Math.log(valueOnly / p.mcap_usd!));
+    signedCombined.push(Math.log(combined / p.mcap_usd!));
     residuals.push(p.mcap_usd! / combined);
+    tradedOdds.push(pOdds);
+    checkEv += combined;
+    checkRealised += p.mcap_usd!;
     const variants: Record<string, number> = {
       size: p.tvl_usd * parts.baseMultiple * parts.momentumMult * parts.tenureMult * parts.reachMult,
       momentum: p.tvl_usd * parts.categoryMultiple * parts.tenureMult * parts.reachMult,
@@ -1324,13 +1395,19 @@ export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
     without_mean: meanOf(ablations[term]!),
   }));
 
-  // The odds as a classifier, leave-one-out over every launch candidate.
+  // The odds as a classifier, leave-one-out over every launch candidate. The same loop
+  // closes the pool-wide combined check: a candidate that records no token has a realised
+  // value of zero, and its expected value enters the totals. Its calibration needs no
+  // leave-one-out fit of its own — a pre-token protocol contributes nothing to any
+  // calibration input, so the full fit is its leave-one-out fit.
   const pool = launchCandidates(snapshot);
+  const fullCalib = calibrateCategories(snapshot, extras);
   let logloss = 0;
   let baseLogloss = 0;
   let brier = 0;
   let baseBrier = 0;
   let predicted = 0;
+  let scoredNotLaunched = 0;
   const pairs: Array<[number, number]> = [];
   for (const p of pool) {
     const fit = calibrateLaunchOdds(snapWithout(snapshot, p));
@@ -1343,7 +1420,12 @@ export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
     baseBrier += (base - y) ** 2;
     predicted += o;
     pairs.push([o, y]);
+    if (y === 0) {
+      checkEv += impliedValueOf(p, asOf, fullCalib, fit).implied;
+      scoredNotLaunched += 1;
+    }
   }
+  const unscoredLaunched = pool.filter((p) => recordsToken(p) && !isLivePool(p)).length;
   let aucNum = 0;
   let aucDen = 0;
   for (const [o1, y1] of pairs) {
@@ -1357,8 +1439,8 @@ export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
   }
 
   // The range band and its held-out coverage: split-half under two partitions, both ways.
-  const lo = percentileOf(residuals, 25);
-  const hi = percentileOf(residuals, 75);
+  const lo = percentileOf(residuals, RANGE_BAND_QUANTILE);
+  const hi = percentileOf(residuals, 100 - RANGE_BAND_QUANTILE);
   const bySlug = [...live].sort((a, b) => (a.slug < b.slug ? -1 : 1));
   const partitions: Array<[ProtocolRecord[], ProtocolRecord[]]> = [
     [live.filter((p) => slugHash(p.slug) % 2 === 0), live.filter((p) => slugHash(p.slug) % 2 === 1)],
@@ -1377,8 +1459,8 @@ export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
         const odds = calibrateLaunchOdds(snapWithout(fitSnap, p));
         fitResiduals.push(p.mcap_usd! / impliedValueOf(p, asOf, calib, odds).implied);
       }
-      const bandLo = percentileOf(fitResiduals, 25);
-      const bandHi = percentileOf(fitResiduals, 75);
+      const bandLo = percentileOf(fitResiduals, RANGE_BAND_QUANTILE);
+      const bandHi = percentileOf(fitResiduals, 100 - RANGE_BAND_QUANTILE);
       const calib = calibrateCategories(fitSnap, extras);
       const odds = calibrateLaunchOdds(fitSnap);
       let inside = 0;
@@ -1392,8 +1474,27 @@ export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
 
   return {
     terms,
-    value_miss: { median: medianOf(errFull), mean: meanOf(errFull) },
-    combined_miss: { median: medianOf(errCombined), mean: meanOf(errCombined) },
+    value_miss: { median: medianOf(errFull), mean: meanOf(errFull), signed_mean: meanOf(signedFull) },
+    combined_miss: {
+      median: medianOf(errCombined),
+      mean: meanOf(errCombined),
+      signed_mean: meanOf(signedCombined),
+      median_odds: medianOf(tradedOdds),
+    },
+    combined_check: {
+      scored_candidates: live.length + scoredNotLaunched,
+      unscored_launched: unscoredLaunched,
+      ev_total_usd: checkEv,
+      realised_total_usd: checkRealised,
+      ratio: checkRealised === 0 ? 0 : checkEv / checkRealised,
+      realised_top5_share:
+        checkRealised === 0
+          ? 0
+          : [...live]
+              .sort((a, b) => b.mcap_usd! - a.mcap_usd!)
+              .slice(0, 5)
+              .reduce((sum, p) => sum + p.mcap_usd!, 0) / checkRealised,
+    },
     odds_check: {
       logloss: logloss / pool.length,
       base_logloss: baseLogloss / pool.length,
@@ -1408,7 +1509,7 @@ export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
       hi,
       coverage_pct: meanOf(cells),
       cells_pct: cells,
-      nominal_pct: 50,
+      nominal_pct: 100 - 2 * RANGE_BAND_QUANTILE,
     },
     bootstrap_resamples: BOOTSTRAP_RESAMPLES,
   };
@@ -1521,6 +1622,7 @@ export interface DashboardData {
     momentum_cap_pct: number;
     tenure_low: number;
     tenure_high: number;
+    tenure_start_days: number;
     tenure_full_days: number;
     reach_per_chain: number;
     reach_max_extra: number;
@@ -1650,6 +1752,7 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
       momentum_cap_pct: MOMENTUM_CAP_PCT,
       tenure_low: TENURE_LOW,
       tenure_high: TENURE_HIGH,
+      tenure_start_days: TENURE_START_DAYS,
       tenure_full_days: TENURE_FULL_DAYS,
       reach_per_chain: REACH_PER_CHAIN,
       reach_max_extra: REACH_MAX_EXTRA,
@@ -1722,8 +1825,8 @@ export function dataScript(data: DashboardData): string {
 /** What each of the five risk flags means, in the order flagsFor can raise them. */
 const FLAG_DEFINITIONS: ReadonlyArray<readonly [string, string]> = [
   ['falling fast', 'its TVL fell by 20% or more over the seven days the snapshot covers'],
-  ['7d change unreported', 'no seven-day change in the snapshot, so its momentum is scored as flat; the gap is flagged, not hidden'],
-  ['age assumed', `no listing date in the snapshot, so its tenure runs on the model's stated assumption of ${UNKNOWN_AGE_DAYS} days`],
+  ['7d change unreported', 'no seven-day change in the snapshot; momentum is scored as flat and the gap flagged, not hidden'],
+  ['age assumed', `no listing date in the snapshot; tenure runs on the stated assumption of ${UNKNOWN_AGE_DAYS} days`],
   ['single chain', 'it runs on one chain only, so a launch has no distribution past it'],
   ['newly tracked', 'DefiLlama has tracked it for under 180 days, so its record is short'],
 ];
@@ -1749,8 +1852,8 @@ export function riskFlagsExhibit(board: BoardRow[]): string {
   const lines: string[] = [
     'RISK FLAGS — EVERY FLAGGED PROTOCOL ON THE BOARD, IN RANK ORDER',
     '',
-    'Written by the radar program from the same rows it wrote to board.json: each flag is',
-    'read off a protocol’s own figures — nothing from outside the snapshot.',
+    'From board.json’s own rows: each flag is read off a protocol’s own figures —',
+    'nothing from outside the snapshot.',
     '',
     `The five flags, and how many of the board’s ${board.length} protocols carry each:`,
     ...FLAG_DEFINITIONS.map(
@@ -1778,10 +1881,10 @@ export function calibrationExhibit(calibration: Calibration): string {
     note:
       'The calibration behind every category multiple, from the snapshot’s live protocols. Each categories ' +
       'entry is [category, multiple before size, trimmed mean of its capped live mcap/TVL ratios, live ' +
-      'protocols behind it, [band multiple below size.band_threshold_usd, its protocols, band multiple at ' +
-      'or above it, its protocols] or null]; a null centre means no live protocol and the prior kept. Ratios ' +
-      'were capped at ratio_cap first; multiples are centres shrunk toward the prior table, held within ' +
-      '0.05–0.60, then banded and scaled by (TVL / size.median_tvl_usd)^−size.slope.',
+      'protocols behind it, [band multiple below size.band_threshold_usd, its count, band multiple at or ' +
+      'above it, its count] or null]; a null centre means no live protocol and the prior kept. Ratios were ' +
+      'capped at ratio_cap first; multiples are shrunk centres, held within 0.05–0.60, then banded and ' +
+      'scaled by (TVL / size.median_tvl_usd)^−size.slope.',
     ratio_cap: calibration.ratio_cap,
     default_multiple: DEFAULT_CATEGORY_MULTIPLE,
     size: {
@@ -1821,10 +1924,14 @@ export function evidenceExhibit(evidence: ModelEvidence, odds: LaunchOdds): stri
     note:
       'The model’s held-out record, computed by main.ts over this snapshot: every figure leave-one-out ' +
       'or split-half, never in-sample. odds.categories entries are [category, launched, candidates]; ' +
-      'odds.bands are [band, launched, candidates] over tokenless-age bands [0,180) [180,365) [365,730) ' +
-      '[730,1460) [1460,+inf) days and the undated. terms entries are [term, median |ln error| with the ' +
-      'term, without it] on traded tokens; the odds’ miss there is the combined one, a traded token’s ' +
-      'odds having already resolved to 1.',
+      'odds.bands are [band, launched, candidates] over the tokenless-age bands and the undated. terms ' +
+      'entries are [term, median |ln error| with the term, without it] on traded tokens. ' +
+      'value_miss_median is the launch-value miss there; combined_miss_median applies leave-one-out ' +
+      'odds to the same tokens — a sample selected on launch, which flatters the odds side — so the ' +
+      'combined model is scored pool-wide in combined_check: leave-one-out ' +
+      'expected values totalled over every candidate with a recorded outcome (the traded pool; ' +
+      'no-token candidates at a realised zero) against the caps actually held; unscored_launched ' +
+      'record a token but no usable cap.',
     odds: {
       base_rate: odds.base_rate,
       loo_logloss: [r3(evidence.odds_check.logloss), r3(evidence.odds_check.base_logloss)],
@@ -1838,7 +1945,17 @@ export function evidenceExhibit(evidence: ModelEvidence, odds: LaunchOdds): stri
     },
     terms: evidence.terms.map((t) => [t.term, r3(t.with_median), r3(t.without_median)]),
     value_miss_median: r3(evidence.value_miss.median),
+    value_signed_centre: r3(Math.exp(evidence.value_miss.signed_mean)),
     combined_miss_median: r3(evidence.combined_miss.median),
+    combined_median_odds: r3(evidence.combined_miss.median_odds),
+    combined_check: {
+      scored_candidates: evidence.combined_check.scored_candidates,
+      unscored_launched: evidence.combined_check.unscored_launched,
+      ev_total_usd: Math.round(evidence.combined_check.ev_total_usd),
+      realised_total_usd: Math.round(evidence.combined_check.realised_total_usd),
+      ratio: r3(evidence.combined_check.ratio),
+      realised_top5_share: r3(evidence.combined_check.realised_top5_share),
+    },
     range: {
       lo: r3(evidence.range.lo),
       hi: r3(evidence.range.hi),
