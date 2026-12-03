@@ -691,7 +691,7 @@
       '<p class="formula">implied value = TVL × category multiple × momentum × tokenless tenure × reach</p>' +
       '<h2>The four factors</h2>' +
       '<ul>' +
-      '<li><strong>Category multiple.</strong> What a launched token in the protocol’s category is worth against the TVL behind it — calibrated from this snapshot itself, not asserted. For each category, the program takes every live protocol in it (one that already records a token) and divides its market cap by its TVL. Two guards run before a category is scored, because a snapshot’s samples can be thin: every ratio in the pool is first capped at the pool’s own 90th percentile, so one extreme ratio — a live protocol worth hundreds of times its TVL — cannot set a category’s price; and the category is then scored at the median of its capped ratios, shrunk toward a prior table by how many live protocols stand behind it, with the thinner samples held hardest — a single live protocol must outvote twelve prior votes, and the prior’s weight eases back to eight as the sample grows — and the result is held between ×0.05 and ×0.60. A category with no live protocol in the snapshot keeps its prior multiple. The table below shows every multiple with the capped median and the sample count it came from, and the line above it prints the cap itself, so the derivation can be checked against the snapshot. The multiples attach to categories, never to a protocol by name.</li>' +
+      '<li><strong>Category multiple.</strong> What a launched token in the protocol’s category is worth against the TVL behind it — calibrated from this snapshot itself, not asserted. For each category, the program takes every live protocol in it (one that already records a token) and divides its market cap by its TVL. Two guards run before a category is scored, because a snapshot’s samples can be thin: every ratio in the pool is first capped at the pool’s own 90th percentile, so one extreme ratio — a live protocol worth hundreds of times its TVL — cannot set a category’s price; and the category is then scored at the trimmed mean of its capped ratios — the middle three-fifths, the top and bottom fifths set aside, so the centre uses most of the sample without letting either tail price it — shrunk toward a prior table by how many live protocols stand behind it, with the thinner samples held hardest — a single live protocol must outvote twelve prior votes, and the prior’s weight eases back to eight as the sample grows — and the result is held between ×0.05 and ×0.60. A category with no live protocol in the snapshot keeps its prior multiple. The table below shows every multiple with the capped trimmed mean and the sample count it came from, and the line above it prints the cap itself, so the derivation can be checked against the snapshot. The multiples attach to categories, never to a protocol by name.</li>' +
       '<li><strong>Momentum.</strong> The seven-day TVL change, clamped to −50%…+100% and weighted at 0.6, so a doubling week lifts value by 60% and a halving week cuts it by 30%. Unreported change counts as flat.</li>' +
       '<li><strong>Tokenless tenure.</strong> How long the protocol has run at scale with no token, from the day DefiLlama began tracking it to the snapshot’s day. The credit rises from ×0.75 to ×1.25 over four years: value and users accrue to a launch the longer it is waited for. An unreported date is assumed at eighteen months and flagged on the protocol’s page.</li>' +
       '<li><strong>Reach.</strong> Each chain past the first adds 4%, up to ten extra chains: a launch is worth more with distribution already built.</li>' +
@@ -728,7 +728,7 @@
     var hr = el('tr');
     hr.appendChild(el('th', null, 'Category'));
     hr.appendChild(el('th', null, 'Multiple'));
-    hr.appendChild(el('th', null, 'Median live mcap / TVL (capped)'));
+    hr.appendChild(el('th', null, 'Trimmed mean live mcap / TVL (capped)'));
     hr.appendChild(el('th', null, 'Live protocols'));
     table.appendChild(hr);
     Object.keys(DATA.model.calibration.by_category).sort(function (a, b) {
@@ -738,7 +738,7 @@
       var tr = el('tr');
       tr.appendChild(el('td', null, cat));
       tr.appendChild(el('td', 'num', fmtMultiple(c.multiple)));
-      tr.appendChild(el('td', 'num', c.realised_median === null ? '—' : fmtMultiple(c.realised_median)));
+      tr.appendChild(el('td', 'num', c.realised_centre === null ? '—' : fmtMultiple(c.realised_centre)));
       tr.appendChild(el('td', 'num', String(c.samples)));
       table.appendChild(tr);
     });
@@ -746,7 +746,7 @@
     var urow = el('tr');
     urow.appendChild(el('td', null, 'No category recorded'));
     urow.appendChild(el('td', 'num', fmtMultiple(unc.multiple)));
-    urow.appendChild(el('td', 'num', unc.realised_median === null ? '—' : fmtMultiple(unc.realised_median)));
+    urow.appendChild(el('td', 'num', unc.realised_centre === null ? '—' : fmtMultiple(unc.realised_centre)));
     urow.appendChild(el('td', 'num', String(unc.samples)));
     table.appendChild(urow);
     var def = el('tr');

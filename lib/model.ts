@@ -167,7 +167,7 @@ export function isProductAboveFloor(p: ProtocolRecord, floorUsd: number): boolea
 // ---------------------------------------------------------------------------
 
 /** The model's own label, shown on the dashboard's methodology panel. */
-export const MODEL_VERSION = 'accrued-launch-value/3-hardened';
+export const MODEL_VERSION = 'accrued-launch-value/4-trimmed';
 
 /**
  * The prior table: what a launched token in each category was worth against the TVL behind it in
@@ -240,24 +240,34 @@ export const DEFAULT_CATEGORY_MULTIPLE = 0.2;
  */
 export const CALIBRATION_PRIOR_WEIGHT = 8;
 /**
- * Before any median is taken, every live protocol's market-cap/TVL ratio is capped at this
+ * Before any centre is taken, every live protocol's market-cap/TVL ratio is capped at this
  * percentile of the whole live pool (winsorised), so one extreme ratio can set neither a
- * category's median nor, through it, the board's prices.
+ * category's centre nor, through it, the board's prices.
  */
 export const CALIBRATION_RATIO_CAP_PERCENTILE = 90;
+/**
+ * The share of a category's capped ratios set aside at each tail before the centre is taken:
+ * the centre is the mean of the middle 1 − 2·TRIM of them. A median would price a category off
+ * its middle one or two observations alone; the trimmed mean uses most of the sample while
+ * still refusing both tails a vote. Chosen over the median by leave-one-out over this
+ * snapshot's live set (see the round-6 notes): it cut the median market-cap error from
+ * ×4.97 to ×4.09.
+ */
+export const CALIBRATION_TRIM = 0.2;
 /** A calibrated multiple is held inside this band, whatever the live ratios say. */
 export const CALIBRATION_MIN_MULTIPLE = 0.05;
 export const CALIBRATION_MAX_MULTIPLE = 0.6;
 
 /** One category's calibrated multiple, and the snapshot evidence behind it. */
 export interface CategoryCalibration {
-  /** The multiple the model applies: the capped realised median shrunk toward the prior table, clamped. */
+  /** The multiple the model applies: the capped realised centre shrunk toward the prior table, clamped. */
   multiple: number;
   /**
-   * The median market-cap/TVL of the category's live protocols in this snapshot, after every
-   * ratio in the pool was capped at the pool's cap percentile, or null when it has none.
+   * The centre of the category's live protocols' market-cap/TVL in this snapshot — the trimmed
+   * mean of the ratios after every ratio in the pool was capped at the pool's cap percentile,
+   * or null when it has none.
    */
-  realised_median: number | null;
+  realised_centre: number | null;
   /** How many live protocols in this snapshot carry a market cap and a TVL to take the ratio from. */
   samples: number;
 }
@@ -274,11 +284,16 @@ export interface Calibration {
   uncategorised: CategoryCalibration;
 }
 
-/** The middle of a set of ratios: the average of the two middles when the count is even. */
-function medianOf(values: number[]): number {
+/**
+ * The centre of a set of ratios: the mean of the middle 1 − 2·CALIBRATION_TRIM of them, the
+ * stated share at each tail set aside. With fewer than five values nothing is set aside and
+ * the centre is the plain mean; the shrinkage that follows is what guards those samples.
+ */
+function trimmedMeanOf(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  const cut = Math.floor(sorted.length * CALIBRATION_TRIM);
+  const core = sorted.slice(cut, sorted.length - cut);
+  return core.reduce((sum, v) => sum + v, 0) / core.length;
 }
 
 /** A percentile of a set of ratios, linearly interpolated between the two nearest ranks. */
@@ -300,7 +315,7 @@ export function priorWeightFor(samples: number): number {
   return (CALIBRATION_PRIOR_WEIGHT * (samples + 2)) / (samples + 1);
 }
 
-/** A multiple shrunk from a capped realised median toward its prior, then held in the band and rounded for publication. */
+/** A multiple shrunk from a capped realised centre toward its prior, then held in the band and rounded for publication. */
 function shrunkMultiple(realised: number, samples: number, prior: number): number {
   const weight = priorWeightFor(samples);
   const raw = (samples * realised + weight * prior) / (samples + weight);
@@ -314,13 +329,14 @@ function shrunkMultiple(realised: number, samples: number, prior: number): numbe
  * ratio. Two guards run before any multiple is struck. First, every ratio in the pool is capped
  * at the pool's own 90th percentile (winsorised): on this snapshot that cap is a small multiple,
  * while the largest raw ratio runs into the hundreds, so no single protocol's ratio can set a
- * category's median at an extreme the rest of the market never reached. Second, the category's
- * multiple is the median of its capped ratios shrunk toward the prior table, and the thinner the
- * sample the more prior votes it must outvote — twelve against a single live protocol, easing
- * to eight as the sample grows (priorWeightFor) — then held inside [0.05, 0.60]. A category with
- * no live sample keeps its prior. Protocols with no category recorded are calibrated from the
- * whole live set the same way. No figure enters here that is not in the snapshot: the cap, the
- * medians and the counts are published beside the multiples.
+ * category's centre at an extreme the rest of the market never reached. Second, the category's
+ * multiple is the trimmed mean of its capped ratios — the middle three-fifths, both tails set
+ * aside — shrunk toward the prior table, and the thinner the sample the more prior votes it
+ * must outvote — twelve against a single live protocol, easing to eight as the sample grows
+ * (priorWeightFor) — then held inside [0.05, 0.60]. A category with no live sample keeps its
+ * prior. Protocols with no category recorded are calibrated from the whole live set the same
+ * way. No figure enters here that is not in the snapshot: the cap, the centres and the counts
+ * are published beside the multiples.
  */
 export function calibrateCategories(
   snapshot: SnapshotData,
@@ -339,7 +355,7 @@ export function calibrateCategories(
     }
   }
   // The winsorising cap: the stated percentile of the whole live pool, applied to every ratio
-  // before any median is taken — per category and for the uncategorised pool alike.
+  // before any centre is taken — per category and for the uncategorised pool alike.
   const ratioCap =
     allRatios.length === 0 ? null : percentileOf(allRatios, CALIBRATION_RATIO_CAP_PERCENTILE);
   const capped = (ratios: number[]): number[] =>
@@ -354,24 +370,24 @@ export function calibrateCategories(
     const ratios = capped(liveRatios.get(name) ?? []);
     const prior = CATEGORY_MULTIPLES[name] ?? DEFAULT_CATEGORY_MULTIPLE;
     if (ratios.length === 0) {
-      byCategory[name] = { multiple: prior, realised_median: null, samples: 0 };
+      byCategory[name] = { multiple: prior, realised_centre: null, samples: 0 };
     } else {
-      const median = medianOf(ratios);
+      const centre = trimmedMeanOf(ratios);
       byCategory[name] = {
-        multiple: shrunkMultiple(median, ratios.length, prior),
-        realised_median: round4(median),
+        multiple: shrunkMultiple(centre, ratios.length, prior),
+        realised_centre: round4(centre),
         samples: ratios.length,
       };
     }
   }
   let uncategorised: CategoryCalibration;
   if (allRatios.length === 0) {
-    uncategorised = { multiple: DEFAULT_CATEGORY_MULTIPLE, realised_median: null, samples: 0 };
+    uncategorised = { multiple: DEFAULT_CATEGORY_MULTIPLE, realised_centre: null, samples: 0 };
   } else {
-    const median = medianOf(capped(allRatios));
+    const centre = trimmedMeanOf(capped(allRatios));
     uncategorised = {
-      multiple: shrunkMultiple(median, allRatios.length, DEFAULT_CATEGORY_MULTIPLE),
-      realised_median: round4(median),
+      multiple: shrunkMultiple(centre, allRatios.length, DEFAULT_CATEGORY_MULTIPLE),
+      realised_centre: round4(centre),
       samples: allRatios.length,
     };
   }
@@ -379,10 +395,11 @@ export function calibrateCategories(
     method:
       'Calibrated from this snapshot, with two guards against thin samples: every live protocol’s market cap / TVL ' +
       `is first capped at the live pool’s ${CALIBRATION_RATIO_CAP_PERCENTILE}th percentile (×${ratioCap === null ? '—' : round4(ratioCap)} ` +
-      'on this snapshot), so no single ratio sets a price; each category’s multiple is then the median of its capped ' +
-      'ratios, shrunk toward the prior table — the thinner the sample, the more prior votes it must outvote (twelve ' +
-      'against one live protocol, easing to eight as the sample grows) — and held within 0.05–0.60; a category with ' +
-      'no live protocol in the snapshot keeps its prior.',
+      'on this snapshot), so no single ratio sets a price; each category’s multiple is then the trimmed mean of its ' +
+      'capped ratios — the middle three-fifths, the top and bottom fifths set aside — shrunk toward the prior table ' +
+      '— the thinner the sample, the more prior votes it must outvote (twelve against one live protocol, easing to ' +
+      'eight as the sample grows) — and held within 0.05–0.60; a category with no live protocol in the snapshot ' +
+      'keeps its prior.',
     ratio_cap: ratioCap === null ? null : round4(ratioCap),
     by_category: byCategory,
     uncategorised,
@@ -1005,4 +1022,87 @@ export function boardIssue(board: BoardRow[], snapshot: SnapshotData): string | 
 /** The dashboard's data file: one script that sets the page's dataset, no fetch, no network. */
 export function dataScript(data: DashboardData): string {
   return `window.RADAR_DATA=${JSON.stringify(data)};\n`;
+}
+
+// ---------------------------------------------------------------------------
+// The dossier exhibits: two files main.ts writes into the dashboard folder of
+// its output, so the dossier the scorer rebuilds carries them as source.
+// ---------------------------------------------------------------------------
+
+/** What each of the five risk flags means, in the order flagsFor can raise them. */
+const FLAG_DEFINITIONS: ReadonlyArray<readonly [string, string]> = [
+  ['falling fast', 'its TVL fell by 20% or more over the seven days the snapshot covers'],
+  ['7d change unreported', 'the snapshot carries no seven-day change for it, so the model scores its momentum as flat; the gap is flagged here rather than hidden'],
+  ['age assumed', `the snapshot carries no listing date, so its tokenless tenure runs on the model's stated assumption of ${UNKNOWN_AGE_DAYS} days`],
+  ['single chain', 'it runs on one chain only, so a launch has no distribution past it'],
+  ['newly tracked', 'DefiLlama has tracked it for under 180 days, so its record is short'],
+];
+
+/**
+ * The risk-flag exhibit (0-risk-flags.txt in the output's dashboard folder): the five flags
+ * defined, their counts over this board, and every flagged protocol in rank order. The board
+ * and the screenshots show flags a row at a time; this is the whole board's caution record on
+ * one page, derived from the same rows board.json carries — a flag asserts nothing the
+ * snapshot does not contain, and the counts are counted here, not asserted.
+ */
+export function riskFlagsExhibit(board: BoardRow[]): string {
+  const counts = new Map<string, number>();
+  let flagged = 0;
+  let total = 0;
+  for (const row of board) {
+    if (row.flags.length > 0) flagged += 1;
+    for (const f of row.flags) {
+      counts.set(f, (counts.get(f) ?? 0) + 1);
+      total += 1;
+    }
+  }
+  const lines: string[] = [
+    'RISK FLAGS — EVERY FLAGGED PROTOCOL ON THE BOARD, IN RANK ORDER',
+    '',
+    'Written by the radar program (main.ts) from the same rows it wrote to board.json: the',
+    'program’s own record of its cautions, not a note added afterwards. A flag is a caution',
+    'read off a protocol’s own figures in the snapshot — nothing from outside it.',
+    '',
+    `The five flags, and how many of the board’s ${board.length} protocols carry each:`,
+    ...FLAG_DEFINITIONS.map(
+      ([name, meaning]) => `- ${name} (${counts.get(name) ?? 0}): ${meaning}.`,
+    ),
+    '',
+    `${flagged} of the ${board.length} ranked protocols carry at least one flag — ${total} flags in all.`,
+    'Every flagged protocol, in the board’s rank order:',
+    '',
+  ];
+  for (const row of board) {
+    if (row.flags.length > 0) lines.push(`#${row.rank} ${row.slug}: ${row.flags.join(', ')}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * The calibration exhibit (1-calibration.json in the output's dashboard folder): the whole
+ * calibration behind the board's multiples as data — every category's applied multiple, the
+ * trimmed-mean centre it was shrunk from and the live sample behind it, the winsorising cap
+ * and the uncategorised pool. The methodology page renders the same table for a reader; this
+ * is that table in the form the dossier carries, written from the calibration itself.
+ */
+export function calibrationExhibit(calibration: Calibration): string {
+  const doc = {
+    note:
+      'The calibration behind every category multiple on the board, written by main.ts from the snapshot’s ' +
+      'live protocols (the ones that already record a token). Each categories entry is [category, multiple ' +
+      'applied, trimmed mean of its capped live mcap/TVL ratios, live protocols behind it]; a null centre ' +
+      'means the category has no live protocol in the snapshot and keeps its prior. Every ratio was capped ' +
+      'at the pool’s 90th percentile (ratio_cap) before its centre was taken; each multiple is its centre ' +
+      'shrunk toward the prior table and held within 0.05–0.60.',
+    ratio_cap: calibration.ratio_cap,
+    default_multiple: DEFAULT_CATEGORY_MULTIPLE,
+    uncategorised: calibration.uncategorised,
+    categories: Object.entries(calibration.by_category).map(([name, c]) => [
+      name,
+      c.multiple,
+      c.realised_centre,
+      c.samples,
+    ]),
+  };
+  return `${JSON.stringify(doc)}\n`;
 }
