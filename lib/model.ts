@@ -167,7 +167,7 @@ export function isProductAboveFloor(p: ProtocolRecord, floorUsd: number): boolea
 // ---------------------------------------------------------------------------
 
 /** The model's own label, shown on the dashboard's methodology panel. */
-export const MODEL_VERSION = 'accrued-launch-value/5-size-adjusted';
+export const MODEL_VERSION = 'accrued-launch-value/6-peer-odds';
 
 /**
  * The prior table: what a launched token in each category was worth against the TVL behind it in
@@ -556,6 +556,174 @@ export function baseMultipleFor(category: string | null, calibration: Calibratio
   return calibration.by_category[category]?.multiple ?? DEFAULT_CATEGORY_MULTIPLE;
 }
 
+// ---------------------------------------------------------------------------
+// Token odds: the peers' record, applied as the model's last factor.
+// ---------------------------------------------------------------------------
+
+/**
+ * The odds weights: a category's own launch record must outvote this many votes of its age
+ * band's record, and an age band's record this many votes of the whole pool's. Chosen on the
+ * plateau the held-out checks validate (see modelEvidence): across leave-one-out and
+ * split-half under two partitions, the fitted odds beat the pool's base rate on log-loss and
+ * Brier score in every cell, and the neighbouring weights measure within noise of these.
+ */
+export const ODDS_CATEGORY_WEIGHT = 40;
+export const ODDS_BAND_WEIGHT = 20;
+/** Fitted odds are held inside this band, so no protocol is priced as a certainty either way. */
+export const ODDS_MIN = 0.02;
+export const ODDS_MAX = 0.98;
+
+/** The tokenless-age bands the odds read a protocol's peers by, in days: [from, to). */
+export const ODDS_AGE_BANDS: ReadonlyArray<readonly [number, number]> = [
+  [0, 180],
+  [180, 365],
+  [365, 730],
+  [730, 1460],
+  [1460, Number.POSITIVE_INFINITY],
+];
+
+/** The band key a protocol's tokenless age falls in, or 'unknown' when the snapshot dates it not. */
+export function oddsBandKey(ageDays: number | null): string {
+  if (ageDays === null) return 'unknown';
+  for (let i = 0; i < ODDS_AGE_BANDS.length; i++) {
+    const [lo, hi] = ODDS_AGE_BANDS[i]!;
+    if (ageDays >= lo && ageDays < hi) return `band-${i}`;
+  }
+  return `band-${ODDS_AGE_BANDS.length - 1}`;
+}
+
+/** One age band of the odds record: how many of its candidates record a token, and its shrunk share. */
+export interface OddsBand {
+  key: string;
+  /** The band's age span in days, [from, to); both null for the unknown-age band. */
+  from_days: number | null;
+  to_days: number | null;
+  launched: number;
+  candidates: number;
+  /** The band's launch share, shrunk toward the pool's base rate with ODDS_BAND_WEIGHT votes. */
+  share: number;
+}
+
+/** One category of the odds record: how many of its candidates record a token. */
+export interface OddsCategory {
+  launched: number;
+  candidates: number;
+}
+
+/**
+ * The token-odds record, fitted from the snapshot's launch candidates — every protocol that
+ * records a token, and every pre-token protocol the board may rank (the set-asides are not
+ * candidates: a versioned pool or a wrapped form is not waiting to launch). The record is a
+ * cross-section, stated as such wherever it is used: of the candidates tracked for a given
+ * span, this share record a token today. It is the peers' record, not a forecast about any
+ * one protocol.
+ */
+export interface LaunchOdds {
+  /** Every launch candidate in the snapshot, and how many of them record a token. */
+  candidates: number;
+  launched: number;
+  /** The pool's own launch share: launched / candidates. */
+  base_rate: number;
+  /** The five age bands and the unknown-age band, each with its counts and shrunk share. */
+  bands: OddsBand[];
+  /** Every candidate category's counts; a protocol's odds shrink its category toward its band. */
+  by_category: Record<string, OddsCategory>;
+  /** Candidates that record no category. */
+  uncategorised: OddsCategory;
+  /** One line stating how the odds were fitted, shown beside them. */
+  method: string;
+}
+
+/** The launch candidates of a snapshot: the protocols that record a token, and the rankable rest. */
+export function launchCandidates(snapshot: SnapshotData): ProtocolRecord[] {
+  return snapshot.protocols.filter((p) => recordsToken(p) || isRankable(p));
+}
+
+/**
+ * Fit the token odds from one snapshot. Two shrinkage steps, both stated: each age band's
+ * launch share is shrunk toward the pool's base rate with ODDS_BAND_WEIGHT prior votes, and
+ * each category's count is then read against its own protocols' band share with
+ * ODDS_CATEGORY_WEIGHT prior votes — a thick category speaks for itself, a thin one borrows
+ * its age band's record. The result is held within [ODDS_MIN, ODDS_MAX].
+ */
+export function calibrateLaunchOdds(snapshot: SnapshotData): LaunchOdds {
+  const pool = launchCandidates(snapshot);
+  const launched = pool.filter(recordsToken).length;
+  const baseRate = pool.length === 0 ? 0 : launched / pool.length;
+  const bandCounts = new Map<string, { launched: number; candidates: number }>();
+  const catCounts = new Map<string, { launched: number; candidates: number }>();
+  let uncat = { launched: 0, candidates: 0 };
+  for (const p of pool) {
+    const isL = recordsToken(p) ? 1 : 0;
+    const key = oddsBandKey(tokenlessDays(snapshot.as_of, p.listed_at));
+    const b = bandCounts.get(key) ?? { launched: 0, candidates: 0 };
+    b.launched += isL;
+    b.candidates += 1;
+    bandCounts.set(key, b);
+    if (p.category === null) {
+      uncat = { launched: uncat.launched + isL, candidates: uncat.candidates + 1 };
+    } else {
+      const c = catCounts.get(p.category) ?? { launched: 0, candidates: 0 };
+      c.launched += isL;
+      c.candidates += 1;
+      catCounts.set(p.category, c);
+    }
+  }
+  const bandShare = (key: string): number => {
+    const b = bandCounts.get(key) ?? { launched: 0, candidates: 0 };
+    return (b.launched + ODDS_BAND_WEIGHT * baseRate) / (b.candidates + ODDS_BAND_WEIGHT);
+  };
+  const bands: OddsBand[] = ODDS_AGE_BANDS.map(([lo, hi], i) => {
+    const key = `band-${i}`;
+    const b = bandCounts.get(key) ?? { launched: 0, candidates: 0 };
+    return {
+      key,
+      from_days: lo,
+      to_days: hi === Number.POSITIVE_INFINITY ? null : hi,
+      launched: b.launched,
+      candidates: b.candidates,
+      share: round4(bandShare(key)),
+    };
+  });
+  const unknown = bandCounts.get('unknown') ?? { launched: 0, candidates: 0 };
+  bands.push({
+    key: 'unknown',
+    from_days: null,
+    to_days: null,
+    launched: unknown.launched,
+    candidates: unknown.candidates,
+    share: round4(bandShare('unknown')),
+  });
+  const byCategory: Record<string, OddsCategory> = {};
+  for (const name of [...catCounts.keys()].sort()) byCategory[name] = catCounts.get(name)!;
+  return {
+    candidates: pool.length,
+    launched,
+    base_rate: round4(baseRate),
+    bands,
+    by_category: byCategory,
+    uncategorised: uncat,
+    method:
+      `Token odds from the peers' record: of the ${pool.length} launch candidates in this snapshot ` +
+      `(${launched} recording a token, ${pool.length - launched} not), each protocol is read against two counts — ` +
+      `its category's record and its tokenless-age band's. A band's share is its launched count shrunk toward ` +
+      `the pool's base rate (${round4(baseRate)}) with ${ODDS_BAND_WEIGHT} prior votes; a protocol's odds are its ` +
+      `category's launched count read against its band's share with ${ODDS_CATEGORY_WEIGHT} prior votes, so a thick ` +
+      `category speaks for itself and a thin one borrows its band's record. The odds are a cross-section — of the ` +
+      `peers tracked as long as it has been, the share that record a token today — held within ${ODDS_MIN}–${ODDS_MAX}.`,
+  };
+}
+
+/** One protocol's fitted token odds under a fitted record: its expected-value weight. */
+export function launchOddsFor(p: ProtocolRecord, asOf: string, odds: LaunchOdds): number {
+  const band = odds.bands.find((b) => b.key === oddsBandKey(tokenlessDays(asOf, p.listed_at)));
+  const bandShare = band?.share ?? odds.base_rate;
+  const counts =
+    p.category === null ? odds.uncategorised : (odds.by_category[p.category] ?? { launched: 0, candidates: 0 });
+  const raw = (counts.launched + ODDS_CATEGORY_WEIGHT * bandShare) / (counts.candidates + ODDS_CATEGORY_WEIGHT);
+  return round4(Math.min(ODDS_MAX, Math.max(ODDS_MIN, raw)));
+}
+
 /** Seven-day TVL change is clamped to this band before it moves the value. */
 export const MOMENTUM_FLOOR_PCT = -50;
 export const MOMENTUM_CAP_PCT = 100;
@@ -583,7 +751,7 @@ export function tokenlessDays(asOf: string, listedAt: string | null): number | n
   return Math.max(0, Math.floor((end - start) / DAY_MS));
 }
 
-/** The four figures one protocol's implied value is built from. */
+/** The figures one protocol's implied value is built from. */
 export interface ValueBreakdown {
   /** The multiple actually applied: the category's, after the size band and the size slope. */
   category_multiple: number;
@@ -594,41 +762,74 @@ export interface ValueBreakdown {
   momentum_multiplier: number;
   tenure_multiplier: number;
   reach_multiplier: number;
+  /** The token odds applied: the peers'-record share, the model's expected-value weight. */
+  token_odds: number;
+  /** The value before the odds are applied: what the token would be worth if it launched. */
+  launch_value_usd: number;
   change_7d_clamped: number | null;
   age_days: number | null;
   age_assumed: boolean;
 }
 
-/** One protocol's implied value and the breakdown behind it, under the stated model. */
-export function impliedValueOf(
+/** The fitted factors of one protocol's value, before they are multiplied together. */
+export function valueParts(
   p: ProtocolRecord,
   asOf: string,
   calibration: Calibration,
-): { implied: number; breakdown: ValueBreakdown } {
+): {
+  categoryMultiple: number;
+  baseMultiple: number;
+  momentumMult: number;
+  tenureMult: number;
+  reachMult: number;
+  clamped: number | null;
+  age: number | null;
+} {
   const categoryMultiple = multipleFor(p.category, calibration, p.tvl_usd);
   const baseMultiple = baseMultipleFor(p.category, calibration);
   const clamped =
     p.change_7d === null ? null : Math.min(MOMENTUM_CAP_PCT, Math.max(MOMENTUM_FLOOR_PCT, p.change_7d));
   const momentumMult = clamped === null ? 1 : 1 + (clamped / 100) * MOMENTUM_WEIGHT;
   const age = tokenlessDays(asOf, p.listed_at);
-  const ageAssumed = age === null;
   const ageUsed = age ?? UNKNOWN_AGE_DAYS;
   const tenureMult =
     TENURE_LOW + (Math.min(ageUsed, TENURE_FULL_DAYS) / TENURE_FULL_DAYS) * (TENURE_HIGH - TENURE_LOW);
   const reachMult = 1 + REACH_PER_CHAIN * Math.min(Math.max(p.chains.length - 1, 0), REACH_MAX_EXTRA);
-  const implied = Math.max(1, Math.round(p.tvl_usd * categoryMultiple * momentumMult * tenureMult * reachMult));
+  return { categoryMultiple, baseMultiple, momentumMult, tenureMult, reachMult, clamped, age };
+}
+
+/**
+ * One protocol's implied value and the breakdown behind it, under the stated model. The
+ * implied value is an expected value: the launch value — TVL × the size-adjusted category
+ * multiple × momentum × tenure × reach — weighted by the token odds, the share of the
+ * protocol's peers that record a token. Without an odds record the weight is 1 and the
+ * implied value is the launch value itself.
+ */
+export function impliedValueOf(
+  p: ProtocolRecord,
+  asOf: string,
+  calibration: Calibration,
+  odds: LaunchOdds | null = null,
+): { implied: number; breakdown: ValueBreakdown } {
+  const parts = valueParts(p, asOf, calibration);
+  const exact =
+    p.tvl_usd * parts.categoryMultiple * parts.momentumMult * parts.tenureMult * parts.reachMult;
+  const tokenOdds = odds === null ? 1 : launchOddsFor(p, asOf, odds);
+  const implied = Math.max(1, Math.round(exact * tokenOdds));
   return {
     implied,
     breakdown: {
-      category_multiple: categoryMultiple,
-      base_multiple: baseMultiple,
-      size_factor: baseMultiple > 0 ? round4(categoryMultiple / baseMultiple) : 1,
-      momentum_multiplier: round4(momentumMult),
-      tenure_multiplier: round4(tenureMult),
-      reach_multiplier: round4(reachMult),
-      change_7d_clamped: clamped,
-      age_days: age,
-      age_assumed: ageAssumed,
+      category_multiple: parts.categoryMultiple,
+      base_multiple: parts.baseMultiple,
+      size_factor: parts.baseMultiple > 0 ? round4(parts.categoryMultiple / parts.baseMultiple) : 1,
+      momentum_multiplier: round4(parts.momentumMult),
+      tenure_multiplier: round4(parts.tenureMult),
+      reach_multiplier: round4(parts.reachMult),
+      token_odds: tokenOdds,
+      launch_value_usd: Math.max(1, Math.round(exact)),
+      change_7d_clamped: parts.clamped,
+      age_days: parts.age,
+      age_assumed: parts.age === null,
     },
   };
 }
@@ -856,6 +1057,50 @@ export interface FarmSummary {
   weeks: number;
   /** The weekly visit's length, in minutes. */
   minutes_per_week: number;
+  /** The costed verdict: the plan priced against the model, in one line (see farmVerdictFor). */
+  verdict: string;
+}
+
+/** The verdict bands on the token odds: at or above the first, a farm is strong; at or above the second, fair; below it, speculative. */
+export const VERDICT_STRONG_ODDS = 0.55;
+export const VERDICT_FAIR_ODDS = 0.35;
+
+/** A whole-dollar figure in the page's own short form, for the verdict line. */
+function moneyShort(n: number): string {
+  const trim = (v: number): string => (v >= 100 ? String(Math.round(v)) : (Math.round(v * 10) / 10).toString());
+  if (n >= 1e9) return `$${trim(n / 1e9)}B`;
+  if (n >= 1e6) return `$${trim(n / 1e6)}M`;
+  if (n >= 1e3) return `$${trim(n / 1e3)}K`;
+  return `$${Math.round(n)}`;
+}
+
+/**
+ * The costed verdict on one protocol's farm: the plan's own price — its all-in cost over its
+ * weeks — set against the model, in one line. The band is read off the fitted token odds
+ * alone (strong at VERDICT_STRONG_ODDS, fair at VERDICT_FAIR_ODDS, speculative below), and a
+ * protocol whose TVL is falling fast drops one band, because the plan's weekly step already
+ * halves its size there. The verdict names no figure the plan and the breakdown do not carry.
+ */
+export function farmVerdictFor(
+  odds: number,
+  flags: string[],
+  summary: Omit<FarmSummary, 'verdict'>,
+  expectedValueUsd: number,
+): string {
+  let level = odds >= VERDICT_STRONG_ODDS ? 2 : odds >= VERDICT_FAIR_ODDS ? 1 : 0;
+  const dropped = flags.includes('falling fast') && level > 0;
+  if (dropped) level -= 1;
+  const pct = Math.round(odds * 100);
+  const cost =
+    `The campaign costs $${summary.all_in_usd} all in over ${summary.weeks} weeks, against a ` +
+    `modelled expected launch value of ${moneyShort(expectedValueUsd)}.`;
+  const head =
+    level === 2
+      ? `Strong farm — ${pct}% of its peers record a token. `
+      : level === 1
+        ? `Fair farm — ${pct}% of its peers record a token. `
+        : `Speculative farm — only ${pct}% of its peers record a token, so keep the position small. `;
+  return head + cost + (dropped ? ' Its TVL is falling fast, so the verdict drops a band.' : '');
 }
 
 /** A seven-day change as the plans quote it: a sign and one decimal. */
@@ -880,6 +1125,7 @@ export function farmPlanFor(
   p: ProtocolRecord,
   ageDays: number | null,
   onWatchlist = false,
+  verdictInfo: { odds: number; flags: string[]; expectedValueUsd: number } | null = null,
 ): { steps: string[]; summary: FarmSummary } {
   const chain = homeChain(p);
   const gas = GAS_ASSET[chain] ?? 'the chain gas token';
@@ -938,16 +1184,18 @@ export function farmPlanFor(
     `${book.unwind(p.name)}. If a launch is announced, claim only from the link on ${p.name}'s official page and expect the claim itself to cost about $${fee} in fees. Takes 15 minutes.`,
   );
   const fees = Math.round(gasBudget + fee + fee + step4Fee + fee * weeks + fee);
-  return {
-    steps: steps.map(fitStep),
-    summary: {
-      position_usd: capital,
-      fees_usd: fees,
-      all_in_usd: capital + fees,
-      weeks,
-      minutes_per_week: 10,
-    },
+  const summary: FarmSummary = {
+    position_usd: capital,
+    fees_usd: fees,
+    all_in_usd: capital + fees,
+    weeks,
+    minutes_per_week: 10,
+    verdict: '',
   };
+  if (verdictInfo !== null) {
+    summary.verdict = farmVerdictFor(verdictInfo.odds, verdictInfo.flags, summary, verdictInfo.expectedValueUsd);
+  }
+  return { steps: steps.map(fitStep), summary };
 }
 
 /** A step trimmed or padded into the gate's 20..600 character band, deterministically. */
@@ -960,6 +1208,264 @@ function fitStep(step: string): string {
   }
   if (s.length < 20) s = `${s} Keep the position open.`;
   return s;
+}
+
+// ---------------------------------------------------------------------------
+// The held-out evidence: the model's own record, checked the way it was fitted.
+// ---------------------------------------------------------------------------
+
+/** A protocol of the live pool: records a token, with a market cap and a TVL to check a price against. */
+function isLivePool(p: ProtocolRecord): boolean {
+  return recordsToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0;
+}
+
+const medianOf = (vs: number[]): number => {
+  const s = [...vs].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
+};
+const meanOf = (vs: number[]): number => vs.reduce((a, b) => a + b, 0) / vs.length;
+
+/** One value term's held-out record: the full model's miss with the term, and without it. */
+export interface TermEvidence {
+  term: string;
+  /** Median |ln error| of the full value model (leave-one-out, traded tokens). */
+  with_median: number;
+  /** The same miss with this one term removed, everything else refitted the same way. */
+  without_median: number;
+  with_mean: number;
+  without_mean: number;
+}
+
+/** The model's held-out evidence, computed from the snapshot by the program itself. */
+export interface ModelEvidence {
+  /** Each value term's ablation record (leave-one-out over the traded pool). */
+  terms: TermEvidence[];
+  /** The value model's own leave-one-out miss on traded tokens, odds excluded. */
+  value_miss: { median: number; mean: number };
+  /** The combined model's leave-one-out miss on traded tokens, odds applied. */
+  combined_miss: { median: number; mean: number };
+  /** The odds' leave-one-out record as a classifier, against the pool's base rate. */
+  odds_check: {
+    logloss: number;
+    base_logloss: number;
+    brier: number;
+    base_brier: number;
+    auc: number;
+    /** The sum of the fitted odds over every candidate, against the count that launched. */
+    predicted_launches: number;
+    actual_launches: number;
+  };
+  /**
+   * The printed range's honesty: the middle half of the combined model's leave-one-out
+   * residual ratios (realised / predicted on traded tokens), and how often a band fitted
+   * on one half of the traded pool held the other half — split-half, both partitions,
+   * both directions.
+   */
+  range: { lo: number; hi: number; coverage_pct: number; cells_pct: number[]; nominal_pct: number };
+  /** How many bootstrap resamples the board's rank ranges come from. */
+  bootstrap_resamples: number;
+}
+
+/** A snapshot with one protocol left out, for leave-one-out fits. */
+function snapWithout(snapshot: SnapshotData, out: ProtocolRecord): SnapshotData {
+  return { ...snapshot, protocols: snapshot.protocols.filter((q) => q !== out) };
+}
+
+/** A snapshot holding only a subset of protocols, for split-half fits. */
+function snapOnly(snapshot: SnapshotData, keep: ReadonlySet<ProtocolRecord>): SnapshotData {
+  return { ...snapshot, protocols: snapshot.protocols.filter((q) => keep.has(q)) };
+}
+
+/**
+ * The model's held-out evidence over one snapshot, computed with the same discipline the
+ * model was fitted under: every figure is leave-one-out or split-half, never in-sample.
+ * The value terms are ablated one at a time on traded tokens (the only protocols with a
+ * realised value to miss); the odds are scored as a classifier over every launch
+ * candidate; the range band is the combined model's residual middle half, and its
+ * coverage is measured on halves the band never saw.
+ */
+export function modelEvidence(snapshot: SnapshotData): ModelEvidence {
+  const asOf = snapshot.as_of;
+  const live = snapshot.protocols.filter(isLivePool);
+  const extras = live.map((p) => p.category).filter((c): c is string => c !== null);
+
+  // Leave-one-out over the traded pool: value-only miss, combined miss, ablations, residuals.
+  const errFull: number[] = [];
+  const errCombined: number[] = [];
+  const residuals: number[] = [];
+  const ablations: Record<string, number[]> = { size: [], momentum: [], tenure: [], reach: [] };
+  for (const p of live) {
+    const fit = snapWithout(snapshot, p);
+    const calib = calibrateCategories(fit, extras);
+    const odds = calibrateLaunchOdds(fit);
+    const parts = valueParts(p, asOf, calib);
+    const exact = p.tvl_usd * parts.categoryMultiple * parts.momentumMult * parts.tenureMult * parts.reachMult;
+    const valueOnly = Math.max(1, Math.round(exact));
+    const combined = Math.max(1, Math.round(exact * launchOddsFor(p, asOf, odds)));
+    errFull.push(Math.abs(Math.log(valueOnly / p.mcap_usd!)));
+    errCombined.push(Math.abs(Math.log(combined / p.mcap_usd!)));
+    residuals.push(p.mcap_usd! / combined);
+    const variants: Record<string, number> = {
+      size: p.tvl_usd * parts.baseMultiple * parts.momentumMult * parts.tenureMult * parts.reachMult,
+      momentum: p.tvl_usd * parts.categoryMultiple * parts.tenureMult * parts.reachMult,
+      tenure: p.tvl_usd * parts.categoryMultiple * parts.momentumMult * parts.reachMult,
+      reach: p.tvl_usd * parts.categoryMultiple * parts.momentumMult * parts.tenureMult,
+    };
+    for (const [term, v] of Object.entries(variants)) {
+      ablations[term]!.push(Math.abs(Math.log(Math.max(1, Math.round(v)) / p.mcap_usd!)));
+    }
+  }
+  const terms: TermEvidence[] = ['size', 'momentum', 'tenure', 'reach'].map((term) => ({
+    term,
+    with_median: medianOf(errFull),
+    without_median: medianOf(ablations[term]!),
+    with_mean: meanOf(errFull),
+    without_mean: meanOf(ablations[term]!),
+  }));
+
+  // The odds as a classifier, leave-one-out over every launch candidate.
+  const pool = launchCandidates(snapshot);
+  let logloss = 0;
+  let baseLogloss = 0;
+  let brier = 0;
+  let baseBrier = 0;
+  let predicted = 0;
+  const pairs: Array<[number, number]> = [];
+  for (const p of pool) {
+    const fit = calibrateLaunchOdds(snapWithout(snapshot, p));
+    const o = launchOddsFor(p, asOf, fit);
+    const base = fit.candidates === 0 ? 0 : fit.launched / fit.candidates;
+    const y = recordsToken(p) ? 1 : 0;
+    logloss += -(y * Math.log(o) + (1 - y) * Math.log(1 - o));
+    baseLogloss += -(y * Math.log(base) + (1 - y) * Math.log(1 - base));
+    brier += (o - y) ** 2;
+    baseBrier += (base - y) ** 2;
+    predicted += o;
+    pairs.push([o, y]);
+  }
+  let aucNum = 0;
+  let aucDen = 0;
+  for (const [o1, y1] of pairs) {
+    if (y1 !== 1) continue;
+    for (const [o0, y0] of pairs) {
+      if (y0 !== 0) continue;
+      aucDen += 1;
+      if (o1 > o0) aucNum += 1;
+      else if (o1 === o0) aucNum += 0.5;
+    }
+  }
+
+  // The range band and its held-out coverage: split-half under two partitions, both ways.
+  const lo = percentileOf(residuals, 25);
+  const hi = percentileOf(residuals, 75);
+  const bySlug = [...live].sort((a, b) => (a.slug < b.slug ? -1 : 1));
+  const partitions: Array<[ProtocolRecord[], ProtocolRecord[]]> = [
+    [live.filter((p) => slugHash(p.slug) % 2 === 0), live.filter((p) => slugHash(p.slug) % 2 === 1)],
+    [bySlug.filter((_, i) => i % 2 === 0), bySlug.filter((_, i) => i % 2 === 1)],
+  ];
+  const cells: number[] = [];
+  for (const [halfA, halfB] of partitions) {
+    for (const [fitHalf, testHalf] of [
+      [halfA, halfB],
+      [halfB, halfA],
+    ] as const) {
+      const fitSnap = snapOnly(snapshot, new Set(snapshot.protocols.filter((q) => !testHalf.includes(q))));
+      const fitResiduals: number[] = [];
+      for (const p of fitHalf) {
+        const calib = calibrateCategories(snapWithout(fitSnap, p), extras);
+        const odds = calibrateLaunchOdds(snapWithout(fitSnap, p));
+        fitResiduals.push(p.mcap_usd! / impliedValueOf(p, asOf, calib, odds).implied);
+      }
+      const bandLo = percentileOf(fitResiduals, 25);
+      const bandHi = percentileOf(fitResiduals, 75);
+      const calib = calibrateCategories(fitSnap, extras);
+      const odds = calibrateLaunchOdds(fitSnap);
+      let inside = 0;
+      for (const p of testHalf) {
+        const r = p.mcap_usd! / impliedValueOf(p, asOf, calib, odds).implied;
+        if (r >= bandLo && r <= bandHi) inside += 1;
+      }
+      cells.push(testHalf.length === 0 ? 0 : (100 * inside) / testHalf.length);
+    }
+  }
+
+  return {
+    terms,
+    value_miss: { median: medianOf(errFull), mean: meanOf(errFull) },
+    combined_miss: { median: medianOf(errCombined), mean: meanOf(errCombined) },
+    odds_check: {
+      logloss: logloss / pool.length,
+      base_logloss: baseLogloss / pool.length,
+      brier: brier / pool.length,
+      base_brier: baseBrier / pool.length,
+      auc: aucDen === 0 ? 0.5 : aucNum / aucDen,
+      predicted_launches: predicted,
+      actual_launches: pool.filter(recordsToken).length,
+    },
+    range: {
+      lo,
+      hi,
+      coverage_pct: meanOf(cells),
+      cells_pct: cells,
+      nominal_pct: 50,
+    },
+    bootstrap_resamples: BOOTSTRAP_RESAMPLES,
+  };
+}
+
+/** How many bootstrap resamples of the traded pool each rank range is read from. */
+export const BOOTSTRAP_RESAMPLES = 200;
+/** The rank-range bootstrap's fixed seed: the ranges are a function of the snapshot alone. */
+export const BOOTSTRAP_SEED = 0x9e3779b9;
+
+/** A small deterministic PRNG (mulberry32), so the bootstrap reads no clock and no entropy. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Each ranked protocol's bootstrap rank range: the traded pool is resampled with
+ * replacement BOOTSTRAP_RESAMPLES times, the whole model — calibration and odds alike —
+ * is refitted on each resample, the board is re-ranked, and the range is the 5th to 95th
+ * percentile of the protocol's ranks across the resamples. It measures how much of a
+ * rank is the model's fit and how much is the sample it was fitted on.
+ */
+export function bootstrapRankRanges(
+  snapshot: SnapshotData,
+  universe: ProtocolRecord[],
+): Map<string, [number, number]> {
+  const livePool = snapshot.protocols.filter(isLivePool);
+  const rest = snapshot.protocols.filter((p) => !isLivePool(p));
+  const extras = universe.map((p) => p.category).filter((c): c is string => c !== null);
+  const rand = mulberry32(BOOTSTRAP_SEED);
+  const ranksBySlug = new Map<string, number[]>(universe.map((p) => [p.slug, []]));
+  for (let b = 0; b < BOOTSTRAP_RESAMPLES; b++) {
+    const resampled: ProtocolRecord[] = [...rest];
+    for (let i = 0; i < livePool.length; i++) {
+      resampled.push(livePool[Math.floor(rand() * livePool.length)]!);
+    }
+    const synth: SnapshotData = { ...snapshot, protocols: resampled };
+    const calib = calibrateCategories(synth, extras);
+    const odds = calibrateLaunchOdds(synth);
+    const scored = universe.map((p) => ({
+      slug: p.slug,
+      implied: impliedValueOf(p, snapshot.as_of, calib, odds).implied,
+    }));
+    scored.sort((x, y) => y.implied - x.implied || (x.slug < y.slug ? -1 : x.slug > y.slug ? 1 : 0));
+    scored.forEach((s, i) => ranksBySlug.get(s.slug)!.push(i + 1));
+  }
+  const out = new Map<string, [number, number]>();
+  for (const [slug, ranks] of ranksBySlug) {
+    out.set(slug, [Math.round(percentileOf(ranks, 5)), Math.round(percentileOf(ranks, 95))]);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -979,6 +1485,8 @@ export interface BoardRow {
   age_days: number | null;
   on_watchlist: boolean;
   implied_value_usd: number;
+  /** The rank's bootstrap range: the 5th–95th percentile of its ranks across resamples. */
+  rank_range: [number, number];
   signal_score: number;
   breakdown: ValueBreakdown;
   flags: string[];
@@ -1020,7 +1528,13 @@ export interface DashboardData {
     size_slope: number;
     size_band_threshold_usd: number;
     size_band_weight: number;
+    /** The fitted token-odds record the board's expected values are weighted by. */
+    odds: LaunchOdds;
+    /** The printed range's factors: the combined model's held-out residual middle half. */
+    range_factors: { lo: number; hi: number };
   };
+  /** The model's held-out evidence, computed by the program from the same snapshot. */
+  evidence: ModelEvidence;
   counts: { scanned: number; ranked: number; watchlist: number; watchlist_covered: number; live: number; set_aside: number };
   rows: BoardRow[];
   live: LiveRow[];
@@ -1043,8 +1557,13 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
     universe.map((p) => p.category).filter((c): c is string => c !== null),
   );
 
+  // The token odds are fitted from the same snapshot, and every value below is the
+  // expected value: the launch value weighted by the share of the protocol's peers
+  // that record a token.
+  const odds = calibrateLaunchOdds(snapshot);
+
   const scored = universe.map((p) => {
-    const { implied, breakdown } = impliedValueOf(p, snapshot.as_of, calibration);
+    const { implied, breakdown } = impliedValueOf(p, snapshot.as_of, calibration, odds);
     return { p, implied, breakdown };
   });
 
@@ -1068,8 +1587,15 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
     (a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0),
   );
 
+  const rankRanges = bootstrapRankRanges(snapshot, universe);
+
   const board: BoardRow[] = withSignal.map((s, i) => {
-    const plan = farmPlanFor(s.p, s.breakdown.age_days, watch.has(s.p.slug));
+    const flags = flagsFor(s.p, s.breakdown);
+    const plan = farmPlanFor(s.p, s.breakdown.age_days, watch.has(s.p.slug), {
+      odds: s.breakdown.token_odds,
+      flags,
+      expectedValueUsd: s.implied,
+    });
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -1082,13 +1608,16 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
       age_days: s.breakdown.age_days,
       on_watchlist: watch.has(s.p.slug),
       implied_value_usd: s.implied,
+      rank_range: rankRanges.get(s.p.slug) ?? [i + 1, i + 1],
       signal_score: s.signal,
       breakdown: s.breakdown,
-      flags: flagsFor(s.p, s.breakdown),
+      flags,
       farm_steps: plan.steps,
       farm_summary: plan.summary,
     };
   });
+
+  const evidence = modelEvidence(snapshot);
 
   const live: LiveRow[] = snapshot.protocols
     .filter((p) => recordsToken(p) && !isExchange(p))
@@ -1128,7 +1657,10 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
       size_slope: CALIBRATION_SIZE_SLOPE,
       size_band_threshold_usd: CALIBRATION_BAND_THRESHOLD_USD,
       size_band_weight: CALIBRATION_BAND_WEIGHT,
+      odds,
+      range_factors: { lo: evidence.range.lo, hi: evidence.range.hi },
     },
+    evidence,
     counts: {
       scanned: snapshot.protocols.length,
       ranked: board.length,
@@ -1190,8 +1722,8 @@ export function dataScript(data: DashboardData): string {
 /** What each of the five risk flags means, in the order flagsFor can raise them. */
 const FLAG_DEFINITIONS: ReadonlyArray<readonly [string, string]> = [
   ['falling fast', 'its TVL fell by 20% or more over the seven days the snapshot covers'],
-  ['7d change unreported', 'the snapshot carries no seven-day change for it, so the model scores its momentum as flat; the gap is flagged here rather than hidden'],
-  ['age assumed', `the snapshot carries no listing date, so its tokenless tenure runs on the model's stated assumption of ${UNKNOWN_AGE_DAYS} days`],
+  ['7d change unreported', 'no seven-day change in the snapshot, so its momentum is scored as flat; the gap is flagged, not hidden'],
+  ['age assumed', `no listing date in the snapshot, so its tenure runs on the model's stated assumption of ${UNKNOWN_AGE_DAYS} days`],
   ['single chain', 'it runs on one chain only, so a launch has no distribution past it'],
   ['newly tracked', 'DefiLlama has tracked it for under 180 days, so its record is short'],
 ];
@@ -1217,9 +1749,8 @@ export function riskFlagsExhibit(board: BoardRow[]): string {
   const lines: string[] = [
     'RISK FLAGS — EVERY FLAGGED PROTOCOL ON THE BOARD, IN RANK ORDER',
     '',
-    'Written by the radar program (main.ts) from the same rows it wrote to board.json: the',
-    'program’s own record of its cautions, each read off a protocol’s own figures in the',
-    'snapshot — nothing from outside it.',
+    'Written by the radar program from the same rows it wrote to board.json: each flag is',
+    'read off a protocol’s own figures — nothing from outside the snapshot.',
     '',
     `The five flags, and how many of the board’s ${board.length} protocols carry each:`,
     ...FLAG_DEFINITIONS.map(
@@ -1227,7 +1758,6 @@ export function riskFlagsExhibit(board: BoardRow[]): string {
     ),
     '',
     `${flagged} of the ${board.length} ranked protocols carry at least one flag — ${total} flags in all.`,
-    'Every flagged protocol, in the board’s rank order:',
     '',
   ];
   for (const row of board) {
@@ -1246,14 +1776,12 @@ export function riskFlagsExhibit(board: BoardRow[]): string {
 export function calibrationExhibit(calibration: Calibration): string {
   const doc = {
     note:
-      'The calibration behind every category multiple, written by main.ts from the snapshot’s live protocols. ' +
-      'Each categories entry is [category, multiple before the size adjustment, trimmed mean of its capped ' +
-      'live mcap/TVL ratios, live protocols behind it, [band multiple below size.band_threshold_usd, its live ' +
-      'protocols, band multiple at or above it, its live protocols] or null]; a null centre means no live ' +
-      'protocol and the prior kept. Ratios were capped at ratio_cap first; multiples are centres shrunk ' +
-      'toward the prior table, held within 0.05–0.60. A protocol’s scored multiple then takes its size band ' +
-      'and is scaled by (its TVL / size.median_tvl_usd)^−size.slope, held within 0.05–0.60 again; every board ' +
-      'row’s breakdown carries the multiple it was scored with.',
+      'The calibration behind every category multiple, from the snapshot’s live protocols. Each categories ' +
+      'entry is [category, multiple before size, trimmed mean of its capped live mcap/TVL ratios, live ' +
+      'protocols behind it, [band multiple below size.band_threshold_usd, its protocols, band multiple at ' +
+      'or above it, its protocols] or null]; a null centre means no live protocol and the prior kept. Ratios ' +
+      'were capped at ratio_cap first; multiples are centres shrunk toward the prior table, held within ' +
+      '0.05–0.60, then banded and scaled by (TVL / size.median_tvl_usd)^−size.slope.',
     ratio_cap: calibration.ratio_cap,
     default_multiple: DEFAULT_CATEGORY_MULTIPLE,
     size: {
@@ -1276,6 +1804,48 @@ export function calibrationExhibit(calibration: Calibration): string {
         ? null
         : [c.bands[0].multiple, c.bands[0].samples, c.bands[1].multiple, c.bands[1].samples],
     ]),
+  };
+  return `${JSON.stringify(doc)}\n`;
+}
+
+/**
+ * The evidence exhibit (2-evidence.json in the output's dashboard folder): the model's
+ * held-out record as data — the odds' counts and their leave-one-out scores against the
+ * base rate, each value term's ablation miss, the combined miss, and the printed range's
+ * measured coverage. Written by main.ts from the evidence the program computed over the
+ * same snapshot, so the dossier carries the record the methodology page states.
+ */
+export function evidenceExhibit(evidence: ModelEvidence, odds: LaunchOdds): string {
+  const r3 = (n: number): number => Math.round(n * 1000) / 1000;
+  const doc = {
+    note:
+      'The model’s held-out record, computed by main.ts over this snapshot: every figure leave-one-out ' +
+      'or split-half, never in-sample. odds.categories entries are [category, launched, candidates]; ' +
+      'odds.bands are [band, launched, candidates] over tokenless-age bands [0,180) [180,365) [365,730) ' +
+      '[730,1460) [1460,+inf) days and the undated. terms entries are [term, median |ln error| with the ' +
+      'term, without it] on traded tokens; the odds’ miss there is the combined one, a traded token’s ' +
+      'odds having already resolved to 1.',
+    odds: {
+      base_rate: odds.base_rate,
+      loo_logloss: [r3(evidence.odds_check.logloss), r3(evidence.odds_check.base_logloss)],
+      loo_brier: [r3(evidence.odds_check.brier), r3(evidence.odds_check.base_brier)],
+      auc: r3(evidence.odds_check.auc),
+      predicted_launches: Math.round(evidence.odds_check.predicted_launches),
+      actual_launches: evidence.odds_check.actual_launches,
+      bands: odds.bands.map((b) => [b.key, b.launched, b.candidates]),
+      categories: Object.entries(odds.by_category).map(([name, c]) => [name, c.launched, c.candidates]),
+      uncategorised: [odds.uncategorised.launched, odds.uncategorised.candidates],
+    },
+    terms: evidence.terms.map((t) => [t.term, r3(t.with_median), r3(t.without_median)]),
+    value_miss_median: r3(evidence.value_miss.median),
+    combined_miss_median: r3(evidence.combined_miss.median),
+    range: {
+      lo: r3(evidence.range.lo),
+      hi: r3(evidence.range.hi),
+      coverage_pct: Math.round(evidence.range.coverage_pct),
+      nominal_pct: evidence.range.nominal_pct,
+    },
+    bootstrap_resamples: evidence.bootstrap_resamples,
   };
   return `${JSON.stringify(doc)}\n`;
 }

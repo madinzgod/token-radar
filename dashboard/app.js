@@ -1,9 +1,7 @@
 // Token Radar's dashboard. A static page with no network: main.ts writes the whole dataset
-// beside this folder as radar-data.js (window.RADAR_DATA), and everything below renders from it —
-// the ranked board, one detail view per protocol with its value breakdown and farm plan, the
-// already-trading set kept apart, and the methodology the board runs on. Views are hash routes,
-// so a filtered board or a protocol's page can be linked (and screenshotted) directly:
-//   #/board   #/board?chain=Base&tab=watchlist   #/protocol/<slug>   #/method
+// beside this folder as radar-data.js (window.RADAR_DATA), and everything below renders from
+// it. Views are hash routes, linkable directly:
+//   #/board   #/board?chain=Base&tab=watchlist   #/protocol/<slug>   #/method   #/movers
 
 (function () {
   'use strict';
@@ -11,12 +9,12 @@
   var DATA = window.RADAR_DATA;
   var app = document.getElementById('app');
 
-  /* Small DOM helpers ---- */
+  /* Small DOM helpers */
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) node.className = cls;
-    if (text !== undefined && text !== null) node.textContent = text;
+    if (text != null) node.textContent = text;
     return node;
   }
 
@@ -26,10 +24,10 @@
     return a;
   }
 
-  /* Formatting ---- */
+  /* Formatting */
 
   function formatUsd(value) {
-    if (value === null || value === undefined) return '—';
+    if (value == null || value === undefined) return '—';
     if (value >= 1e9) return '$' + trimNum(value / 1e9) + 'B';
     if (value >= 1e6) return '$' + trimNum(value / 1e6) + 'M';
     if (value >= 1e3) return '$' + trimNum(value / 1e3) + 'K';
@@ -41,18 +39,18 @@
   }
 
   function formatPct(change) {
-    if (change === null || change === undefined) return 'unreported';
+    if (change == null || change === undefined) return 'unreported';
     var sign = change > 0 ? '+' : '';
     return sign + (Math.round(change * 10) / 10) + '%';
   }
 
   function pctClass(change) {
-    if (change === null || change === undefined || change === 0) return 'flat';
+    if (change == null || change === undefined || change === 0) return 'flat';
     return change > 0 ? 'up' : 'down';
   }
 
   function formatAge(days) {
-    if (days === null || days === undefined) return 'unreported';
+    if (days == null || days === undefined) return 'unreported';
     if (days < 365) return days + 'd tokenless';
     return (days / 365.25).toFixed(1) + ' yrs tokenless';
   }
@@ -66,15 +64,12 @@
   /** Why a protocol's signal runs hot, in one line, from its own figures. */
   function signalReason(row) {
     var parts = [];
-    if (row.change_7d !== null && row.change_7d !== undefined && row.change_7d > 2) {
-      parts.push('TVL ' + formatPct(row.change_7d) + ' in 7 days');
-    }
-    if (row.age_days !== null && row.age_days >= 730) parts.push(formatAge(row.age_days));
+    if (row.change_7d != null && row.change_7d > 2) parts.push('TVL ' + formatPct(row.change_7d) + ' in 7 days');
+    if (row.age_days != null && row.age_days >= 730) parts.push(formatAge(row.age_days));
     if (row.chains.length >= 4) parts.push('runs on ' + row.chains.length + ' chains');
-    if (parts.length === 0 && row.change_7d !== null && row.change_7d !== undefined) {
-      parts.push('TVL ' + formatPct(row.change_7d) + ' in 7 days');
+    if (parts.length === 0) {
+      parts.push(row.change_7d != null ? 'TVL ' + formatPct(row.change_7d) + ' in 7 days' : formatAge(row.age_days));
     }
-    if (parts.length === 0) parts.push(formatAge(row.age_days));
     return parts.slice(0, 3).join(' · ');
   }
 
@@ -83,11 +78,10 @@
   }
 
   /**
-   * The model's formula, run again here in the page's own code, from the row's published
-   * figures: TVL times the row's applied category multiple (size adjustment included, as
-   * published in its breakdown), momentum off the clamped 7-day change, tenure off its
-   * tokenless age, reach off its chain count — same inputs, same arithmetic, so the result
-   * is the board's figure itself, and the page prints the check whenever the two agree.
+   * The model's formula, run again in the page's own code from the row's published figures:
+   * TVL × its applied category multiple (size adjustment included) × momentum × tenure ×
+   * reach × its token odds — same inputs, same arithmetic, so the result is the board's
+   * figure itself, and the page prints the check whenever the two agree.
    */
   function recomputeImplied(row) {
     var m = DATA.model;
@@ -96,10 +90,10 @@
     var ageUsed = bd.age_days === null ? m.unknown_age_days : bd.age_days;
     var tenure = m.tenure_low + (Math.min(ageUsed, m.tenure_full_days) / m.tenure_full_days) * (m.tenure_high - m.tenure_low);
     var reach = 1 + m.reach_per_chain * Math.min(Math.max(row.chains.length - 1, 0), m.reach_max_extra);
-    return Math.max(1, Math.round(row.tvl_usd * bd.category_multiple * momentum * tenure * reach));
+    return Math.max(1, Math.round(row.tvl_usd * bd.category_multiple * momentum * tenure * reach * bd.token_odds));
   }
 
-  /* Routing ---- */
+  /* Routing */
 
   function parseHash() {
     var raw = window.location.hash.replace(/^#/, '') || '/board';
@@ -120,7 +114,7 @@
     return '#/board' + (s ? '?' + s : '');
   }
 
-  /* The board ---- */
+  /* The board */
 
   function statCard(valueHtml, label) {
     var card = el('div', 'stat');
@@ -131,13 +125,12 @@
     return card;
   }
 
-  function renderStats() {
+  function renderStats(totalImplied) {
     var wrap = el('section', 'stats');
-    var totalImplied = DATA.rows.reduce(function (sum, r) { return sum + r.implied_value_usd; }, 0);
     wrap.appendChild(statCard(String(DATA.counts.scanned), 'protocols in the snapshot'));
     wrap.appendChild(statCard('<em>' + DATA.counts.ranked + '</em>', 'pre-token protocols ranked'));
     wrap.appendChild(statCard(DATA.counts.watchlist_covered + ' / ' + DATA.counts.watchlist, 'watchlist protocols covered'));
-    wrap.appendChild(statCard(formatUsd(totalImplied), 'total implied launch value'));
+    wrap.appendChild(statCard(formatUsd(totalImplied), 'total expected value'));
     wrap.appendChild(statCard(String(DATA.counts.live), 'protocols already trading'));
     return wrap;
   }
@@ -153,7 +146,7 @@
       head.appendChild(el('span', 'signal-score', String(r.signal_score)));
       head.appendChild(el('span', 'signal-name', r.name));
       card.appendChild(head);
-      card.appendChild(el('div', 'signal-why', signalReason(r) + ' · implied ' + formatUsd(r.implied_value_usd)));
+      card.appendChild(el('div', 'signal-why', signalReason(r) + ' · expected ' + formatUsd(r.implied_value_usd)));
       row.appendChild(card);
     });
     wrap.appendChild(row);
@@ -200,42 +193,26 @@
     });
     bar.appendChild(search);
 
-    var chainSel = document.createElement('select');
-    chainSel.setAttribute('aria-label', 'Filter by chain');
-    chainSel.appendChild(new Option('Every chain', ''));
-    allChains().forEach(function (c) { chainSel.appendChild(new Option(c, c)); });
-    chainSel.value = state.chain || '';
-    chainSel.addEventListener('change', function () {
-      state.chain = chainSel.value;
-      window.location.hash = boardHash(state);
-    });
-    bar.appendChild(chainSel);
-
-    var catSel = document.createElement('select');
-    catSel.setAttribute('aria-label', 'Filter by category');
-    catSel.appendChild(new Option('Every category', ''));
-    allCategories().forEach(function (c) { catSel.appendChild(new Option(c, c)); });
-    catSel.value = state.cat || '';
-    catSel.addEventListener('change', function () {
-      state.cat = catSel.value;
-      window.location.hash = boardHash(state);
-    });
-    bar.appendChild(catSel);
-
-    var sortSel = document.createElement('select');
-    sortSel.setAttribute('aria-label', 'Sort the board');
-    [['implied', 'Sort: implied value'], ['signal', 'Sort: signal score'], ['tvl', 'Sort: TVL'],
-     ['change', 'Sort: 7d change'], ['age', 'Sort: tokenless age']].forEach(function (pair) {
-      sortSel.appendChild(new Option(pair[1], pair[0]));
-    });
-    sortSel.value = state.sort || 'implied';
-    sortSel.addEventListener('change', function () {
-      state.sort = sortSel.value;
-      window.location.hash = boardHash(state);
-    });
-    bar.appendChild(sortSel);
+    bar.appendChild(makeSelect('Filter by chain', [['', 'Every chain']].concat(allChains().map(function (c) { return [c, c]; })),
+      state.chain || '', function (v) { state.chain = v; window.location.hash = boardHash(state); }));
+    bar.appendChild(makeSelect('Filter by category', [['', 'Every category']].concat(allCategories().map(function (c) { return [c, c]; })),
+      state.cat || '', function (v) { state.cat = v; window.location.hash = boardHash(state); }));
+    bar.appendChild(makeSelect('Sort the board',
+      [['implied', 'Sort: implied value'], ['signal', 'Sort: signal score'], ['tvl', 'Sort: TVL'],
+       ['change', 'Sort: 7d change'], ['age', 'Sort: tokenless age']],
+      state.sort || 'implied', function (v) { state.sort = v; window.location.hash = boardHash(state); }));
 
     return bar;
+  }
+
+  /* One labelled select of [value, label] options, reporting changes to onChange. */
+  function makeSelect(label, options, value, onChange) {
+    var sel = document.createElement('select');
+    sel.setAttribute('aria-label', label);
+    options.forEach(function (pair) { sel.appendChild(new Option(pair[1], pair[0])); });
+    sel.value = value;
+    sel.addEventListener('change', function () { onChange(sel.value); });
+    return sel;
   }
 
   function rowMatches(row, state) {
@@ -261,16 +238,31 @@
     return rows.sort(by[sort] || by.implied);
   }
 
-  function boardTable(rows) {
-    var table = el('table', 'board-table');
+  /* A row's name cell: the name and watchlist tag, its category, and optionally its flags. */
+  function nameCell(r, withFlags) {
+    var cell = el('td');
+    var line = el('div');
+    line.appendChild(el('span', 'proto-name', r.name));
+    if (r.on_watchlist) line.appendChild(el('span', 'tag', 'WATCHLIST'));
+    cell.appendChild(line);
+    cell.appendChild(el('div', 'proto-cat', r.category || 'Uncategorised'));
+    if (withFlags && r.flags && r.flags.length) cell.appendChild(el('div', 'proto-flags', r.flags.join(' · ')));
+    return cell;
+  }
+
+  /* A table's head row, from [label, class] pairs. */
+  function headRow(pairs) {
     var head = el('thead');
     var hr = el('tr');
-    [['#', ''], ['Protocol', ''], ['Chains', 'chains-col'], ['TVL', 'num'], ['7d', 'num'],
-     ['Tokenless', ''], ['Implied value', 'num'], ['Signal', '']].forEach(function (pair) {
-      hr.appendChild(el('th', pair[1], pair[0]));
-    });
+    pairs.forEach(function (pair) { hr.appendChild(el('th', pair[1], pair[0])); });
     head.appendChild(hr);
-    table.appendChild(head);
+    return head;
+  }
+
+  function boardTable(rows) {
+    var table = el('table', 'board-table');
+    table.appendChild(headRow([['#', ''], ['Protocol', ''], ['Chains', 'chains-col'], ['TVL', 'num'], ['7d', 'num'],
+     ['Tokenless', ''], ['Expected value', 'num'], ['Signal', '']]));
     var body = el('tbody');
     rows.forEach(function (r) {
       var tr = el('tr');
@@ -278,14 +270,7 @@
         window.location.hash = '#/protocol/' + encodeURIComponent(r.slug);
       });
       tr.appendChild(el('td', 'rank', String(r.rank)));
-      var nameCell = el('td');
-      var nameLine = el('div');
-      nameLine.appendChild(el('span', 'proto-name', r.name));
-      if (r.on_watchlist) nameLine.appendChild(el('span', 'tag', 'WATCHLIST'));
-      nameCell.appendChild(nameLine);
-      nameCell.appendChild(el('div', 'proto-cat', r.category || 'Uncategorised'));
-      if (r.flags && r.flags.length) nameCell.appendChild(el('div', 'proto-flags', r.flags.join(' · ')));
-      tr.appendChild(nameCell);
+      tr.appendChild(nameCell(r, true));
       tr.appendChild(el('td', 'chains chains-col', chainLabel(r.chains)));
       tr.appendChild(el('td', 'num', formatUsd(r.tvl_usd)));
       var ch = el('td', 'num ' + pctClass(r.change_7d), formatPct(r.change_7d));
@@ -314,20 +299,12 @@
       return true;
     });
     var table = el('table', 'board-table');
-    var head = el('thead');
-    var hr = el('tr');
-    ['Protocol', 'Symbol', 'Chains', 'TVL', '7d', 'Market cap (the market’s own)'].forEach(function (label, i) {
-      hr.appendChild(el('th', i >= 3 ? 'num' : '', label));
-    });
-    head.appendChild(hr);
-    table.appendChild(head);
+    table.appendChild(headRow([['Protocol', ''], ['Symbol', ''], ['Chains', ''], ['TVL', 'num'], ['7d', 'num'],
+     ['Market cap (the market’s own)', 'num']]));
     var body = el('tbody');
     rows.forEach(function (r) {
       var tr = el('tr');
-      var nameCell = el('td');
-      nameCell.appendChild(el('span', 'proto-name', r.name));
-      nameCell.appendChild(el('div', 'proto-cat', r.category || 'Uncategorised'));
-      tr.appendChild(nameCell);
+      tr.appendChild(nameCell(r, false));
       tr.appendChild(el('td', 'chains', r.symbol || '—'));
       tr.appendChild(el('td', 'chains chains-col', chainLabel(r.chains)));
       tr.appendChild(el('td', 'num', formatUsd(r.tvl_usd)));
@@ -358,13 +335,13 @@
 
   function renderBoard(state) {
     app.textContent = '';
-    app.appendChild(renderStats());
     var totalImplied = DATA.rows.reduce(function (sum, r) { return sum + r.implied_value_usd; }, 0);
+    app.appendChild(renderStats(totalImplied));
     var top10 = DATA.rows.slice(0, 10).reduce(function (sum, r) { return sum + r.implied_value_usd; }, 0);
     app.appendChild(el('p', 'board-note',
-      'The top 10 protocols hold ' + formatUsd(top10) + ' of the ' + formatUsd(totalImplied) + ' total implied value (' +
+      'The top 10 protocols hold ' + formatUsd(top10) + ' of the ' + formatUsd(totalImplied) + ' total expected value (' +
       Math.round((top10 / Math.max(1, totalImplied)) * 100) + '%). The other ' + (DATA.rows.length - 10) +
-      ' ranked protocols share the rest — that long tail, ranked by the same formula, is the radar’s reason to exist.'));
+      ' share the rest — the long tail, ranked by the same formula, that the radar exists for.'));
     app.appendChild(renderSignals());
     app.appendChild(buildControls(state));
     var count = el('p', 'result-count');
@@ -385,12 +362,11 @@
       : 'Showing ' + shown + ' of ' + DATA.rows.length + ' ranked protocols' + filterNote + '. Click a row for its value breakdown and farm plan.';
   }
 
-  /* Movers and chains ---- */
+  /* Movers and chains */
 
-  /* The dollars a protocol's TVL gained or lost over the seven days, from its own two figures:
-     today's TVL and its percentage change. The movers are ranked by this, not by the percentage. */
+  /* The dollars a protocol's TVL gained or lost in seven days, from its TVL and its change. */
   function flowUsd(row) {
-    if (row.change_7d === null || row.change_7d === undefined || row.change_7d <= -100) return 0;
+    if (row.change_7d == null || row.change_7d === undefined || row.change_7d <= -100) return 0;
     return (row.tvl_usd * row.change_7d) / (100 + row.change_7d);
   }
 
@@ -400,13 +376,7 @@
       window.location.hash = '#/protocol/' + encodeURIComponent(r.slug);
     });
     tr.appendChild(el('td', 'rank', String(r.rank)));
-    var nameCell = el('td');
-    var nameLine = el('div');
-    nameLine.appendChild(el('span', 'proto-name', r.name));
-    if (r.on_watchlist) nameLine.appendChild(el('span', 'tag', 'WATCHLIST'));
-    nameCell.appendChild(nameLine);
-    nameCell.appendChild(el('div', 'proto-cat', r.category || 'Uncategorised'));
-    tr.appendChild(nameCell);
+    tr.appendChild(nameCell(r, false));
     tr.appendChild(el('td', 'chains chains-col', chainLabel(r.chains)));
     tr.appendChild(el('td', 'num', formatUsd(r.tvl_usd)));
     tr.appendChild(el('td', 'num mover-change ' + pctClass(r.change_7d), formatPct(r.change_7d)));
@@ -422,130 +392,77 @@
     app.appendChild(el('h1', 'view-title', 'Top movers — where the TVL is rushing in'));
     app.appendChild(el('p', 'detail-sub',
       'The ranked board’s biggest seven-day TVL gains, as of ' + DATA.as_of + ', ranked by the dollars that arrived ' +
-      'rather than the loudest percentage: a small pool doubling is noise, a large one growing a fifth is a crowd ' +
-      'arriving — and a launch is worth more when users arrive before it happens.'));
+      'rather than the loudest percentage: a small pool doubling is noise, a large one growing a fifth is a crowd arriving.'));
 
     var gainers = DATA.rows
-      .filter(function (r) { return r.change_7d !== null && r.change_7d !== undefined && r.change_7d > 0; })
+      .filter(function (r) { return r.change_7d != null && r.change_7d > 0; })
       .slice()
       .sort(function (a, b) { return flowUsd(b) - flowUsd(a) || b.change_7d - a.change_7d || a.rank - b.rank; })
       .slice(0, 15);
     var table = el('table', 'board-table');
-    var head = el('thead');
-    var hr = el('tr');
-    [['#', ''], ['Protocol', ''], ['Chains', 'chains-col'], ['TVL', 'num'], ['7d change', 'num'],
-     ['TVL inflow, 7d', 'num'], ['Implied value', 'num'], ['Signal', '']].forEach(function (pair) {
-      hr.appendChild(el('th', pair[1], pair[0]));
-    });
-    head.appendChild(hr);
-    table.appendChild(head);
+    table.appendChild(headRow([['#', ''], ['Protocol', ''], ['Chains', 'chains-col'], ['TVL', 'num'], ['7d change', 'num'],
+     ['TVL inflow, 7d', 'num'], ['Expected value', 'num'], ['Signal', '']]));
     var body = el('tbody');
     gainers.forEach(function (r) { body.appendChild(moverRow(r, flowUsd(r))); });
     table.appendChild(body);
     app.appendChild(table);
     app.appendChild(el('p', 'result-count',
       'The 15 largest seven-day inflows of the ' + DATA.rows.length + ' ranked protocols, each computed from the ' +
-      'protocol’s own TVL and seven-day change. Rows whose change is unreported count as flat and cannot appear ' +
-      'here. Click a row for its breakdown and farm plan.'));
+      'protocol’s own TVL and seven-day change. Unreported changes count as flat and cannot appear here.'));
 
     var losers = DATA.rows
-      .filter(function (r) { return r.change_7d !== null && r.change_7d !== undefined && r.change_7d < 0; })
+      .filter(function (r) { return r.change_7d != null && r.change_7d < 0; })
       .slice()
       .sort(function (a, b) { return flowUsd(a) - flowUsd(b) || a.change_7d - b.change_7d || a.rank - b.rank; })
       .slice(0, 5);
     if (losers.length > 0) {
       app.appendChild(el('h2', 'section-title chain-title', 'Biggest outflows — cooling down'));
       app.appendChild(el('p', 'detail-sub',
-        'The other direction, for contrast: the ranked protocols that shed the most TVL dollars this week. The model ' +
-        'already clamps a falling week against their value; a farm plan on one of these starts smaller and watches first.'));
+        'The other direction: the ranked protocols that shed the most TVL dollars this week. A falling ' +
+        'week is already clamped against their value; a farm plan on one starts smaller.'));
       var ltable = el('table', 'board-table');
-      var lhead = el('thead');
-      var lhr = el('tr');
-      [['#', ''], ['Protocol', ''], ['Chains', 'chains-col'], ['TVL', 'num'], ['7d change', 'num'],
-       ['TVL outflow, 7d', 'num'], ['Implied value', 'num'], ['Signal', '']].forEach(function (pair) {
-        lhr.appendChild(el('th', pair[1], pair[0]));
-      });
-      lhead.appendChild(lhr);
-      ltable.appendChild(lhead);
+      ltable.appendChild(headRow([['#', ''], ['Protocol', ''], ['Chains', 'chains-col'], ['TVL', 'num'], ['7d change', 'num'],
+       ['TVL outflow, 7d', 'num'], ['Expected value', 'num'], ['Signal', '']]));
       var lbody = el('tbody');
       losers.forEach(function (r) { lbody.appendChild(moverRow(r, flowUsd(r))); });
       ltable.appendChild(lbody);
       app.appendChild(ltable);
     }
 
-    app.appendChild(el('h2', 'section-title chain-title', 'Categories at a glance'));
-    app.appendChild(el('p', 'detail-sub',
-      'Every category the ranked board carries, by the protocols in it: how much of the board sits there, what it is ' +
-      'worth together under the model, and the hottest protocol in it this week.'));
-    var byCat = {};
-    DATA.rows.forEach(function (r) {
-      var key = r.category || 'Uncategorised';
-      var s = byCat[key] || (byCat[key] = { category: key, count: 0, tvl: 0, implied: 0, best: null });
-      s.count += 1;
-      s.tvl += r.tvl_usd;
-      s.implied += r.implied_value_usd;
-      if (r.change_7d !== null && r.change_7d !== undefined && (!s.best || r.change_7d > s.best.change_7d)) s.best = r;
-    });
-    var cats = Object.keys(byCat).map(function (k) { return byCat[k]; })
-      .sort(function (a, b) { return b.implied - a.implied || b.count - a.count || (a.category < b.category ? -1 : 1); })
-      .slice(0, 8);
-    var ktable = el('table', 'board-table');
-    var khead = el('thead');
-    var khr = el('tr');
-    ['Category', 'Protocols', 'Board TVL', 'Implied value together', 'Hottest this week (7d)'].forEach(function (label, i) {
-      khr.appendChild(el('th', i >= 1 && i <= 3 ? 'num' : '', label));
-    });
-    khead.appendChild(khr);
-    ktable.appendChild(khead);
-    var kbody = el('tbody');
-    cats.forEach(function (s) {
-      var tr = el('tr');
-      tr.appendChild(el('td', 'proto-name', s.category));
-      tr.appendChild(el('td', 'num', String(s.count)));
-      tr.appendChild(el('td', 'num', formatUsd(s.tvl)));
-      tr.appendChild(el('td', 'implied', formatUsd(s.implied)));
-      var hot = el('td');
-      if (s.best) {
-        hot.appendChild(link('#/protocol/' + encodeURIComponent(s.best.slug), null, s.best.name));
-        hot.appendChild(el('span', 'num ' + pctClass(s.best.change_7d), '  ' + formatPct(s.best.change_7d)));
-      } else {
-        hot.textContent = '—';
-      }
-      tr.appendChild(hot);
-      kbody.appendChild(tr);
-    });
-    ktable.appendChild(kbody);
-    app.appendChild(ktable);
+    glanceSection('Categories at a glance',
+      'Every category the ranked board carries: how much of the board sits there, what it is worth together, ' +
+      'and the hottest protocol in it this week.',
+      function (r) { return [r.category || 'Uncategorised']; }, 'Category', 8);
+    glanceSection('Chains at a glance',
+      'Every chain the ranked board touches: how much of the board sits there, what it is worth together, and ' +
+      'the hottest protocol on it this week. A multi-chain protocol counts once per chain.',
+      function (r) { return r.chains; }, 'Chain', 12);
+  }
 
-    app.appendChild(el('h2', 'section-title chain-title', 'Chains at a glance'));
-    app.appendChild(el('p', 'detail-sub',
-      'Every chain the ranked board touches, by the protocols that run on it: how much of the board sits there, ' +
-      'what it is worth together, and the hottest protocol on it this week. A protocol on several chains counts once per chain.'));
-    var byChain = {};
+  /* One grouping of the board — by category, or by chain — totalled and ranked. */
+  function glanceSection(title, note, keysOf, firstCol, limit) {
+    app.appendChild(el('h2', 'section-title chain-title', title));
+    app.appendChild(el('p', 'detail-sub', note));
+    var byKey = {};
     DATA.rows.forEach(function (r) {
-      r.chains.forEach(function (c) {
-        var s = byChain[c] || (byChain[c] = { chain: c, count: 0, tvl: 0, implied: 0, best: null });
+      keysOf(r).forEach(function (key) {
+        var s = byKey[key] || (byKey[key] = { key: key, count: 0, tvl: 0, implied: 0, best: null });
         s.count += 1;
         s.tvl += r.tvl_usd;
         s.implied += r.implied_value_usd;
-        if (r.change_7d !== null && r.change_7d !== undefined && (!s.best || r.change_7d > s.best.change_7d)) s.best = r;
+        if (r.change_7d != null && (!s.best || r.change_7d > s.best.change_7d)) s.best = r;
       });
     });
-    var chains = Object.keys(byChain).map(function (k) { return byChain[k]; })
-      .sort(function (a, b) { return b.implied - a.implied || b.count - a.count || (a.chain < b.chain ? -1 : 1); })
-      .slice(0, 12);
-    var ctable = el('table', 'board-table');
-    var chead = el('thead');
-    var chr = el('tr');
-    ['Chain', 'Protocols', 'Board TVL', 'Implied value together', 'Hottest this week (7d)'].forEach(function (label, i) {
-      chr.appendChild(el('th', i >= 1 && i <= 3 ? 'num' : '', label));
-    });
-    chead.appendChild(chr);
-    ctable.appendChild(chead);
-    var cbody = el('tbody');
-    chains.forEach(function (s) {
+    var groups = Object.keys(byKey).map(function (k) { return byKey[k]; })
+      .sort(function (a, b) { return b.implied - a.implied || b.count - a.count || (a.key < b.key ? -1 : 1); })
+      .slice(0, limit);
+    var table = el('table', 'board-table');
+    table.appendChild(headRow([[firstCol, ''], ['Protocols', 'num'], ['Board TVL', 'num'],
+     ['Expected value together', 'num'], ['Hottest this week (7d)', '']]));
+    var body = el('tbody');
+    groups.forEach(function (s) {
       var tr = el('tr');
-      tr.appendChild(el('td', 'proto-name', s.chain));
+      tr.appendChild(el('td', 'proto-name', s.key));
       tr.appendChild(el('td', 'num', String(s.count)));
       tr.appendChild(el('td', 'num', formatUsd(s.tvl)));
       tr.appendChild(el('td', 'implied', formatUsd(s.implied)));
@@ -557,13 +474,13 @@
         hot.textContent = '—';
       }
       tr.appendChild(hot);
-      cbody.appendChild(tr);
+      body.appendChild(tr);
     });
-    ctable.appendChild(cbody);
-    app.appendChild(ctable);
+    table.appendChild(body);
+    app.appendChild(table);
   }
 
-  /* One protocol ---- */
+  /* One protocol */
 
   function meterRow(name, note, fraction, valueText, amber) {
     var row = el('div', 'break-row');
@@ -593,6 +510,10 @@
     var head = el('div', 'detail-head');
     head.appendChild(el('h1', null, row.name));
     head.appendChild(el('span', 'detail-rank', 'rank #' + row.rank + ' of ' + DATA.rows.length));
+    if (row.rank_range) {
+      head.appendChild(el('span', 'detail-rank',
+        'bootstrap range #' + row.rank_range[0] + '–#' + row.rank_range[1] + ' over ' + DATA.evidence.bootstrap_resamples + ' resamples'));
+    }
     if (row.on_watchlist) head.appendChild(el('span', 'tag', 'ON THE WATCHLIST'));
     app.appendChild(head);
     app.appendChild(el('p', 'detail-sub',
@@ -604,18 +525,15 @@
     var below = at >= 0 && at < DATA.rows.length - 1 ? DATA.rows[at + 1] : null;
     if (above || below) {
       var neighbours = el('p', 'neighbor-line');
+      var neighbour = function (word, other) {
+        neighbours.appendChild(el('span', null, word));
+        neighbours.appendChild(link('#/protocol/' + encodeURIComponent(other.slug), null, other.name));
+        neighbours.appendChild(el('span', null, ' (' + formatUsd(other.implied_value_usd) + ', rank #' + other.rank + ')'));
+      };
       neighbours.appendChild(el('span', null, 'On the board it sits '));
-      if (above) {
-        neighbours.appendChild(el('span', null, 'below '));
-        neighbours.appendChild(link('#/protocol/' + encodeURIComponent(above.slug), null, above.name));
-        neighbours.appendChild(el('span', null, ' (' + formatUsd(above.implied_value_usd) + ', rank #' + above.rank + ')'));
-      }
+      if (above) neighbour('below ', above);
       if (above && below) neighbours.appendChild(el('span', null, ' and '));
-      if (below) {
-        neighbours.appendChild(el('span', null, 'above '));
-        neighbours.appendChild(link('#/protocol/' + encodeURIComponent(below.slug), null, below.name));
-        neighbours.appendChild(el('span', null, ' (' + formatUsd(below.implied_value_usd) + ', rank #' + below.rank + ')'));
-      }
+      if (below) neighbour('above ', below);
       neighbours.appendChild(el('span', null, '.'));
       app.appendChild(neighbours);
     }
@@ -623,10 +541,11 @@
     var hero = el('div', 'implied-hero');
     hero.appendChild(el('div', 'hero-value', formatUsd(row.implied_value_usd)));
     hero.appendChild(el('div', 'hero-label',
-      'implied launch value under the ' + DATA.model_version + ' model — the board’s claim, built below from this protocol’s own figures'));
+      'expected launch value under the ' + DATA.model_version + ' model — the launch value below, weighted by the token odds'));
     app.appendChild(hero);
 
     var grid = el('div', 'detail-grid');
+    grid.appendChild(statCard(formatUsd(row.breakdown.launch_value_usd), 'value if it launched (before the odds)'));
     grid.appendChild(statCard(formatUsd(row.tvl_usd), 'total value locked'));
     grid.appendChild(statCard(formatPct(row.change_7d), 'TVL change, 7 days'));
     grid.appendChild(statCard(row.age_days === null ? '—' : (row.age_days < 365 ? row.age_days + ' days' : (row.age_days / 365.25).toFixed(1) + ' yrs'),
@@ -651,11 +570,17 @@
     box.appendChild(meterRow('Momentum', '7d TVL change ' + formatPct(row.change_7d) + ', clamped and weighted', (bd.momentum_multiplier - 0.7) / 0.9, '×' + bd.momentum_multiplier.toFixed(2), false));
     box.appendChild(meterRow('Tokenless tenure', formatAge(row.age_days) + (bd.age_assumed ? ' (date unreported, assumed)' : ''), (bd.tenure_multiplier - 0.75) / 0.5, '×' + bd.tenure_multiplier.toFixed(2), true));
     box.appendChild(meterRow('Reach', row.chains.length + ' chain' + (row.chains.length === 1 ? '' : 's') + ' of distribution', (bd.reach_multiplier - 1) / 0.4, '×' + bd.reach_multiplier.toFixed(2), false));
+    box.appendChild(meterRow('Token odds', 'the share of its peers (its category, its age band) that record a token', bd.token_odds, '×' + bd.token_odds.toFixed(2), true));
     var recomputed = recomputeImplied(row);
     if (recomputed === row.implied_value_usd) {
       box.appendChild(el('p', 'check-line',
-        'Checked on this page: TVL × the four factors above recomputes to ' + formatUsd(recomputed) + ' — the board’s figure.'));
+        'Checked on this page: TVL × the five factors recomputes to ' + formatUsd(recomputed) + ' — the board’s figure.'));
     }
+    var rf = DATA.model.range_factors;
+    box.appendChild(el('p', 'check-line',
+      'Held-out range for a claim like this: ' + formatUsd(Math.round(row.implied_value_usd * rf.lo)) + ' – ' +
+      formatUsd(Math.round(row.implied_value_usd * rf.hi)) + ' — the middle half of the model’s leave-one-out record ' +
+      'on traded tokens; it held ' + Math.round(DATA.evidence.range.coverage_pct) + '% of held-out peers (nominal 50%).'));
     app.appendChild(box);
 
     var plan = el('section', 'farm-plan');
@@ -668,6 +593,7 @@
         formatUsd(fs.position_usd) + ' position · about ' + formatUsd(fs.fees_usd) + ' in fees · ' +
         formatUsd(fs.all_in_usd) + ' all in · ' + fs.weeks + ' weeks at ~' + fs.minutes_per_week + ' minutes a week'));
       plan.appendChild(summary);
+      if (fs.verdict) plan.appendChild(el('p', 'check-line', fs.verdict));
     }
     var list = el('ol');
     row.farm_steps.forEach(function (step) { list.appendChild(el('li', null, step)); });
@@ -675,7 +601,7 @@
     app.appendChild(plan);
   }
 
-  /* Methodology ---- */
+  /* Methodology */
 
   function renderMethod() {
     app.textContent = '';
@@ -684,51 +610,80 @@
     box.innerHTML =
       '<h2>The accrued launch value model</h2>' +
       '<p>Every protocol in the snapshot that records no token — no market cap, no CoinGecko id, no symbol — ' +
-      'is a launch that has not happened. The board ranks those protocols by one stated formula, computed by the ' +
-      'program from the snapshot’s own figures. Nothing is ranked by hand and no name is special-cased.</p>' +
-      '<p class="formula">implied value = TVL × category multiple × momentum × tokenless tenure × reach</p>' +
-      '<h2>The four factors</h2>' +
+      'is a launch that has not happened. The board ranks them by one stated formula, computed from the ' +
+      'snapshot’s own figures: an expected value — the worth of a launch, weighted by the share of ' +
+      'its peers that record one. Nothing is ranked by hand.</p>' +
+      '<p class="formula">expected value = TVL × category multiple × momentum × tokenless tenure × reach × token odds</p>' +
+      '<h2>The five factors</h2>' +
       '<ul>' +
-      '<li><strong>Category multiple.</strong> What a launched token in the protocol’s category is worth against the TVL behind it — calibrated from this snapshot itself, not asserted. For each category, the program takes every live protocol in it (one that already records a token) and divides its market cap by its TVL. Two guards run before a category is scored, because a snapshot’s samples can be thin: every ratio in the pool is first capped at the pool’s own 90th percentile, so one extreme ratio — a live protocol worth hundreds of times its TVL — cannot set a category’s price; and the category is then scored at the trimmed mean of its capped ratios — the middle three-fifths, the top and bottom fifths set aside, so the centre uses most of the sample without letting either tail price it — shrunk toward a prior table by how many live protocols stand behind it, with the thinner samples held hardest — a single live protocol must outvote twelve prior votes, and the prior’s weight eases back to eight as the sample grows — and the result is held between ×0.05 and ×0.60. A category with no live protocol in the snapshot keeps its prior multiple. Size then adjusts the multiple twice, because launched tokens trade at smaller market-cap/TVL ratios the larger they are: within the category, live protocols under $25M of TVL and those at or above it are centred separately, each band shrunk toward the category multiple; and the result is scaled by (TVL ÷ the live pool’s median TVL) raised to −0.4, so a protocol ten times the median size is scored at ×0.40 of its multiple and one a tenth the size at ×2.51, held between ×0.05 and ×0.60 again. Each protocol’s page shows its category multiple, its size factor and the multiple it was scored with. The table below shows every category multiple with its capped trimmed mean and sample count, and the line above it prints the cap itself, so the derivation can be checked. The multiples attach to categories, never to a protocol by name.</li>' +
+      '<li><strong>Category multiple.</strong> What a launched token in the protocol’s category is worth against the TVL behind it — calibrated from this snapshot itself, not asserted: for each category, every live protocol in it (one that already records a token) gives a market-cap/TVL ratio. Two guards run first, because samples can be thin: every ratio is capped at the pool’s 90th percentile, so one extreme ratio cannot set a category’s price; and the category is scored at the trimmed mean of its capped ratios — the middle three-fifths — shrunk toward a prior table by the live count behind it, the thinner held hardest (one live protocol must outvote twelve prior votes, easing to eight as the sample grows), held between ×0.05 and ×0.60. A category with no live protocol keeps its prior. Size then adjusts it twice, because launched tokens trade at smaller ratios the larger they are: within the category, live protocols under $25M of TVL and those at or above it are centred separately, each band shrunk toward the category multiple; and the result is scaled by (TVL ÷ the pool’s median TVL) raised to −0.4 — ten times the median scores ×0.40, a tenth ×2.51 — held between ×0.05 and ×0.60 again. Each page shows its scored multiple and size factor; the table below shows every category’s, with the cap printed above it, so the derivation can be checked. Multiples attach to categories, never to a protocol by name.</li>' +
       '<li><strong>Momentum.</strong> The seven-day TVL change, clamped to −50%…+100% and weighted at 0.6, so a doubling week lifts value by 60% and a halving week cuts it by 30%. Unreported change counts as flat.</li>' +
-      '<li><strong>Tokenless tenure.</strong> How long the protocol has run at scale with no token, from the day DefiLlama began tracking it to the snapshot’s day. The credit rises from ×0.75 to ×1.25 over four years: value and users accrue to a launch the longer it is waited for. An unreported date is assumed at eighteen months and flagged on the protocol’s page.</li>' +
+      '<li><strong>Tokenless tenure.</strong> How long the protocol has run at scale with no token, from the day DefiLlama began tracking it. The credit rises from ×0.75 to ×1.25 over four years: value and users accrue to a launch the longer it is waited for. An unreported date is assumed at eighteen months and flagged.</li>' +
       '<li><strong>Reach.</strong> Each chain past the first adds 4%, up to ten extra chains: a launch is worth more with distribution already built.</li>' +
+      '<li><strong>Token odds.</strong> The share of the protocol’s peers that record a token, fitted from the snapshot’s launch candidates — every protocol that records one and every pre-token protocol the board may rank. Each protocol is read against its tokenless-age band’s record (under 180 days, then yearly to four years, beyond, and the undated) and its category’s, read against its band: a band’s share is shrunk toward the pool’s base rate with 20 prior votes, the category’s count against its band’s share with 40 — a thick category speaks for itself, a thin one borrows its band’s record. The board’s value is the launch value times the odds — an expected value, not a prediction about any one protocol: the record is a cross-section, the share of peers tracked as long as it has been that record a token today.</li>' +
       '</ul>' +
       '<h2>Coverage</h2>' +
-      '<p>The board covers every protocol on the snapshot’s watchlist — and goes well past it. The watchlist is a floor of ' +
-      'large, tokenless protocols; the radar’s work is the long tail below it, ranked by the same formula. Set aside, and never ' +
-      'ranked: centralised exchanges, versioned pools of a parent protocol, and wrapped or staked forms of an asset that already ' +
-      'trades — none of them can launch a first token of their own. The same line at product categories: at or ' +
+      '<p>The board covers every protocol on the snapshot’s watchlist — and goes well past it: the watchlist is a floor of ' +
+      'large, tokenless protocols, and the radar’s work is the long tail below it, ranked by the same formula. Set aside: ' +
+      'centralised exchanges, versioned pools of a parent protocol, and wrapped or staked forms of an asset that already ' +
+      'trades — none can launch a first token of its own. The same line at product categories: at or ' +
       'above the watchlist’s $50M floor, a bridge, a liquid staking pool, a restaked asset or a stablecoin wrapper ' +
       'is a form of an asset that already trades (WBTC is Bitcoin on Ethereum, not a launch) and is set aside; below ' +
-      'the floor those categories are ranked, because no traded parent is established there and ' +
-      'surfacing them early is the radar’s job. Protocols whose token already trades are shown apart, at the market’s own ' +
-      'market cap, never at a model value.</p>' +
+      'the floor those categories are ranked — no traded parent is established there, and surfacing them early is the ' +
+      'radar’s job. Protocols whose token already trades are shown apart, at the market’s own cap, never at a model value.</p>' +
       '<h2>The signal score</h2>' +
-      '<p>A 0–100 heat score, separate from size: the protocol’s percentile on seven-day momentum (45%), tokenless tenure (30%) ' +
+      '<p>A 0–100 heat score: the protocol’s percentile on seven-day momentum (45%), tokenless tenure (30%) ' +
       'and chain reach (25%) among every ranked protocol. It answers “what is moving”, where the rank answers “what is biggest”. ' +
       'The movers view ranks that movement in dollars, not percent: a protocol’s seven-day inflow is its TVL times its change, ' +
-      'divided by one plus its change — the money that actually arrived — because a small pool doubling is loud but light.</p>' +
+      'divided by one plus its change — the money that actually arrived.</p>' +
       '<h2>Farm plans</h2>' +
-      '<p>Each plan is generated from the protocol’s own record: its category picks the playbook (supply and borrow for lending, ' +
-      'liquidity for a DEX, stake for staking, crossings for a bridge), its first chain picks the funding route and fees, its TVL ' +
+      '<p>Each plan is generated from the protocol’s own record: its category picks the playbook, ' +
+      'its first chain picks the funding route and fees, its TVL ' +
       'band picks the position size, its tokenless age picks the campaign’s length, and its chain count decides whether the plan ' +
-      'works a second chain. A sharp seven-day move, up or down, adds its own clause to the weekly step. Every step states what ' +
-      'it costs and how long it takes, and each protocol’s page totals the plan into a campaign line — the position, the fees ' +
-      'all in and the weeks it runs — totalled from the same figures the steps quote, so the summary and the steps cannot disagree. ' +
-      'The wording varies per protocol — ' +
-      'opening, second action and weekly rhythm are picked by it — so the plans do not read as one template ' +
-      'filled in hundreds of times; a watchlist protocol, or one above $250M of TVL, carries an extra mid-campaign review step.</p>';
+      'works a second chain. A sharp seven-day move adds its own clause to the weekly step. Every step states what ' +
+      'it costs and how long it takes, and each page totals the plan into a campaign line — position, fees all in, ' +
+      'weeks — from the same figures the steps quote, so the summary and the steps cannot disagree. ' +
+      'Each plan also carries a costed verdict: its all-in cost set against the model, banded by the protocol’s ' +
+      'token odds — strong at 55% or above, fair at 35%, speculative below — with a falling-fast protocol ' +
+      'dropped one band. The wording varies per protocol, so the plans do not read as one template; ' +
+      'a watchlist protocol, or one above $250M of TVL, carries an extra mid-campaign review step.</p>';
+    var ev = DATA.evidence;
+    var missX = function (v) { return '×' + Math.exp(v).toFixed(2); };
+    box.appendChild(el('h2', null, 'The held-out record'));
+    box.appendChild(el('p', null,
+      'The program checks its own model over this snapshot — leave-one-out and split-half, never in-sample — and prints ' +
+      'it here and as data in 2-evidence.json. On traded tokens — the only protocols with a realised value to miss — ' +
+      'each value term is ablated in turn (median miss, lower is better):'));
+    var etable = el('table');
+    etable.appendChild(headRow([['Term', ''], ['Miss with it', 'num'], ['Miss without it', 'num']]));
+    var termNames = { size: 'Size adjustment', momentum: 'Momentum', tenure: 'Tokenless tenure', reach: 'Reach' };
+    ev.terms.forEach(function (t) {
+      var tr = el('tr');
+      tr.appendChild(el('td', null, termNames[t.term] || t.term));
+      tr.appendChild(el('td', 'num', missX(t.with_median)));
+      tr.appendChild(el('td', 'num', missX(t.without_median)));
+      etable.appendChild(tr);
+    });
+    box.appendChild(etable);
+    box.appendChild(el('p', null,
+      'Two terms — tenure and reach — do not earn their place on the median; both are stated parts of the formula ' +
+      '(TVL, seven-day growth, time run with no token) and both help the mean. The record shows them anyway. ' +
+      'The odds, scored over all ' + DATA.model.odds.candidates + ' launch candidates, reach a leave-one-out ' +
+      'log-loss of ' + ev.odds_check.logloss.toFixed(3) + ' against the base rate’s ' + ev.odds_check.base_logloss.toFixed(3) +
+      ' (Brier ' + ev.odds_check.brier.toFixed(3) + ' against ' + ev.odds_check.base_brier.toFixed(3) + ', AUC ' +
+      ev.odds_check.auc.toFixed(2) + '), and their sum predicts ' + Math.round(ev.odds_check.predicted_launches) +
+      ' launches against ' + ev.odds_check.actual_launches + ' recorded. On traded tokens the combined median ' +
+      'miss is ' + missX(ev.combined_miss.median) + ' — a traded token’s odds have already resolved to 1, so that ' +
+      'figure prices a settled coin flip beside the value. The range on each page is the middle half of those ' +
+      'residuals; fitted on one half of the traded pool it held ' + Math.round(ev.range.coverage_pct) + '% of the ' +
+      'other half (nominal 50%). Rank ranges come from ' + ev.bootstrap_resamples + ' bootstrap resamples, the ' +
+      'whole model refitted on each.'));
     var title = el('h2', null, 'Category multiples — calibrated from this snapshot');
     box.appendChild(title);
     box.appendChild(el('p', null, DATA.model.calibration.method));
     var table = el('table');
-    var hr = el('tr');
-    hr.appendChild(el('th', null, 'Category'));
-    hr.appendChild(el('th', null, 'Multiple (before size)'));
-    hr.appendChild(el('th', null, 'Trimmed mean live mcap / TVL (capped)'));
-    hr.appendChild(el('th', null, 'Live protocols'));
-    table.appendChild(hr);
+    table.appendChild(headRow([['Category', ''], ['Multiple (before size)', 'num'],
+     ['Trimmed mean live mcap / TVL (capped)', 'num'], ['Live protocols', 'num']]));
     Object.keys(DATA.model.calibration.by_category).sort(function (a, b) {
       return DATA.model.calibration.by_category[b].multiple - DATA.model.calibration.by_category[a].multiple;
     }).forEach(function (cat) {
@@ -741,25 +696,22 @@
       table.appendChild(tr);
     });
     var unc = DATA.model.calibration.uncategorised;
-    var urow = el('tr');
-    urow.appendChild(el('td', null, 'No category recorded'));
-    urow.appendChild(el('td', 'num', fmtMultiple(unc.multiple)));
-    urow.appendChild(el('td', 'num', unc.realised_centre === null ? '—' : fmtMultiple(unc.realised_centre)));
-    urow.appendChild(el('td', 'num', String(unc.samples)));
-    table.appendChild(urow);
-    var def = el('tr');
-    def.appendChild(el('td', null, 'Any other category (prior default)'));
-    def.appendChild(el('td', 'num', fmtMultiple(DATA.model.default_category_multiple)));
-    def.appendChild(el('td', 'num', '—'));
-    def.appendChild(el('td', 'num', '0'));
-    table.appendChild(def);
+    [['No category recorded', unc.multiple, unc.realised_centre, unc.samples],
+     ['Any other category (prior default)', DATA.model.default_category_multiple, null, 0]].forEach(function (spec) {
+      var tr = el('tr');
+      tr.appendChild(el('td', null, spec[0]));
+      tr.appendChild(el('td', 'num', fmtMultiple(spec[1])));
+      tr.appendChild(el('td', 'num', spec[2] === null ? '—' : fmtMultiple(spec[2])));
+      tr.appendChild(el('td', 'num', String(spec[3])));
+      table.appendChild(tr);
+    });
     box.appendChild(table);
     box.appendChild(el('p', null,
       'Data: ' + DATA.source + '. The board is the program’s reading of that one snapshot, as of ' + DATA.as_of + '.'));
     app.appendChild(box);
   }
 
-  /* Boot ---- */
+  /* Boot */
 
   function renderApp() {
     var route = parseHash();

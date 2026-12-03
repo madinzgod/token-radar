@@ -7,11 +7,13 @@
 //   <output>/board.json        the ranked board, one row per protocol, farm plan included
 //   <output>/radar-data.js     the dashboard's dataset, written beside dashboard/ as the page
 //                              expects it, from the same rows so page and board cannot disagree
-//   <output>/dashboard/        a copy of this repository's dashboard/, plus two exhibits the
-//                              program writes from the board and the calibration —
-//                              0-risk-flags.txt (every flagged protocol, in rank order) and
-//                              1-calibration.json (every category multiple as data) — so the
-//                              dossier carries them as source beside the page's own files
+//   <output>/dashboard/        a copy of this repository's dashboard/, plus three exhibits
+//                              the program writes from the board, the calibration and its
+//                              own held-out evidence — 0-risk-flags.txt (every flagged
+//                              protocol, in rank order), 1-calibration.json (every category
+//                              multiple as data) and 2-evidence.json (the odds' counts and
+//                              the model's held-out record as data) — so the dossier
+//                              carries them as source beside the page's own files
 //   <output>/screenshots/      a copy of this repository's screenshots/
 //   <output>/dossier.json      the judge's summary, written last with the vendored library,
 //                              byte for byte what the scorer rebuilds from the same files
@@ -25,7 +27,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, calibrationExhibit, dataScript, parseSnapshot, riskFlagsExhibit } from './lib/model.ts';
+import { boardIssue, buildRadar, calibrationExhibit, dataScript, evidenceExhibit, parseSnapshot, riskFlagsExhibit } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 /** The gate's caps, as the kit's reference/gate.json states them and the scorer enforces them. */
@@ -87,13 +89,14 @@ if (!dashboardFiles.includes('index.html')) fail('dashboard/ holds no index.html
 if (!dashboardFiles.some((n) => n.endsWith('.css'))) fail('dashboard/ holds no stylesheet');
 if (!dashboardFiles.some((n) => n.endsWith('.js'))) fail('dashboard/ holds no script');
 
-// The two exhibits, written into the output's dashboard folder before the dossier is built:
-// they are derived from this run's board and calibration alone, so the dossier the scorer
-// rebuilds from the same folder carries them byte for byte, and a fresh snapshot re-derives
-// them with no edits here. Their names sort them ahead of the page's own files in the
-// dossier's source text.
+// The three exhibits, written into the output's dashboard folder before the dossier is built:
+// they are derived from this run's board, calibration, odds and evidence alone, so the dossier
+// the scorer rebuilds from the same folder carries them byte for byte, and a fresh snapshot
+// re-derives them with no edits here. Their names sort them ahead of the page's own files in
+// the dossier's source text.
 writeFileSync(join(outputDir, 'dashboard', '0-risk-flags.txt'), riskFlagsExhibit(board));
 writeFileSync(join(outputDir, 'dashboard', '1-calibration.json'), calibrationExhibit(data.model.calibration));
+writeFileSync(join(outputDir, 'dashboard', '2-evidence.json'), evidenceExhibit(data.evidence, data.model.odds));
 
 const shots = copyInto(join(repoDir, 'screenshots'), join(outputDir, 'screenshots'));
 if (shots.length < 3 || shots.length > 4) {
@@ -116,5 +119,5 @@ writeFileSync(
 process.stdout.write(
   `token-radar: snapshot of ${snapshot.as_of}: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist\n` +
     `token-radar: ranked ${board.length} pre-token protocols (${data.counts.set_aside} set aside, ${data.counts.live} already trading)\n` +
-    `token-radar: wrote board.json (${board.length} rows), radar-data.js, dashboard/ (${dashboardFiles.length + 2} files), screenshots/ (${shots.length} images), dossier.json\n`,
+    `token-radar: wrote board.json (${board.length} rows), radar-data.js, dashboard/ (${dashboardFiles.length + 3} files), screenshots/ (${shots.length} images), dossier.json\n`,
 );

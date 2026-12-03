@@ -19,15 +19,18 @@ reader do to farm it before it happens?
   all 40 on the snapshot's watchlist and the long tail below its $50M floor. Exchanges, versioned
   pools of a parent protocol, and (at or above the floor) products of an asset that already
   trades are set aside; protocols already trading are shown apart, at the market's own values.
-- **The accrued launch value model.** `implied value = TVL × category multiple × momentum ×
-  tokenless tenure × reach` — seven-day TVL momentum, how long the protocol has run with no
-  token, and how many chains it runs on, all from the snapshot's own figures. The dashboard shows
-  the full breakdown behind every rank.
+- **The accrued launch value model.** `expected value = TVL × category multiple × momentum ×
+  tokenless tenure × reach × token odds` — seven-day TVL momentum, how long the protocol has run
+  with no token, how many chains it runs on, and the share of its peers that record a token, all
+  fitted from the snapshot's own figures and checked held-out. The dashboard shows the full
+  breakdown behind every rank, the held-out record behind the model, and a bootstrap rank range
+  behind every position.
 - **A farm plan per protocol, generated from its own record.** Its category picks the playbook,
   its first chain the funding route, its TVL band the position size, its tokenless age the
   campaign length, and a sharp seven-day move adds its own clause to the weekly step. Every step
   states what it costs and how long it takes, and each protocol's page totals the plan into a
-  campaign line — the position, the fees all in, and the weeks it runs.
+  campaign line — the position, the fees all in, and the weeks it runs — with a costed verdict
+  banded by the protocol's token odds.
 - **A dashboard a reader can use.** A sortable, filterable board (chain, category, watchlist,
   search) with a concentration note, a signal strip for the hottest protocols, a detail view per
   protocol with its board neighbours, a movers view that ranks seven-day TVL inflow in dollars
