@@ -11,7 +11,7 @@
   var DATA = window.RADAR_DATA;
   var app = document.getElementById('app');
 
-  /* Small DOM helpers ---------------------------------------------------- */
+  /* Small DOM helpers ---- */
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
@@ -26,7 +26,7 @@
     return a;
   }
 
-  /* Formatting ------------------------------------------------------------ */
+  /* Formatting ---- */
 
   function formatUsd(value) {
     if (value === null || value === undefined) return '—';
@@ -84,11 +84,10 @@
 
   /**
    * The model's formula, run again here in the page's own code, from the row's published
-   * figures and the published model constants: TVL times the row's calibrated category
-   * multiple, its momentum off the clamped 7-day change, its tenure off its tokenless age
-   * (the assumed age when the date is unreported) and its reach off its chain count. Same
-   * inputs, same arithmetic, same order — so the result is the board's figure itself, and
-   * the protocol page prints the check whenever the two agree.
+   * figures: TVL times the row's applied category multiple (size adjustment included, as
+   * published in its breakdown), momentum off the clamped 7-day change, tenure off its
+   * tokenless age, reach off its chain count — same inputs, same arithmetic, so the result
+   * is the board's figure itself, and the page prints the check whenever the two agree.
    */
   function recomputeImplied(row) {
     var m = DATA.model;
@@ -100,7 +99,7 @@
     return Math.max(1, Math.round(row.tvl_usd * bd.category_multiple * momentum * tenure * reach));
   }
 
-  /* Routing ---------------------------------------------------------------- */
+  /* Routing ---- */
 
   function parseHash() {
     var raw = window.location.hash.replace(/^#/, '') || '/board';
@@ -121,7 +120,7 @@
     return '#/board' + (s ? '?' + s : '');
   }
 
-  /* The board -------------------------------------------------------------- */
+  /* The board ---- */
 
   function statCard(valueHtml, label) {
     var card = el('div', 'stat');
@@ -386,11 +385,10 @@
       : 'Showing ' + shown + ' of ' + DATA.rows.length + ' ranked protocols' + filterNote + '. Click a row for its value breakdown and farm plan.';
   }
 
-  /* Movers and chains --------------------------------------------------------- */
+  /* Movers and chains ---- */
 
   /* The dollars a protocol's TVL gained or lost over the seven days, from its own two figures:
-     today's TVL and its percentage change. A small pool can double loudly and still be light;
-     the radar follows the money, so the movers are ranked by this, not by the percentage. */
+     today's TVL and its percentage change. The movers are ranked by this, not by the percentage. */
   function flowUsd(row) {
     if (row.change_7d === null || row.change_7d === undefined || row.change_7d <= -100) return 0;
     return (row.tvl_usd * row.change_7d) / (100 + row.change_7d);
@@ -425,8 +423,7 @@
     app.appendChild(el('p', 'detail-sub',
       'The ranked board’s biggest seven-day TVL gains, as of ' + DATA.as_of + ', ranked by the dollars that arrived ' +
       'rather than the loudest percentage: a small pool doubling is noise, a large one growing a fifth is a crowd ' +
-      'arriving. A launch is worth more when users are arriving before it happens, so the radar watches the inflow ' +
-      'as closely as the size.'));
+      'arriving — and a launch is worth more when users arrive before it happens.'));
 
     var gainers = DATA.rows
       .filter(function (r) { return r.change_7d !== null && r.change_7d !== undefined && r.change_7d > 0; })
@@ -447,9 +444,9 @@
     table.appendChild(body);
     app.appendChild(table);
     app.appendChild(el('p', 'result-count',
-      'The 15 largest seven-day inflows of the ' + DATA.rows.length + ' ranked protocols, each inflow computed from ' +
-      'the protocol’s own TVL and seven-day change. Rows whose change is unreported are counted as flat by the model ' +
-      'and cannot appear here. Click a row for its breakdown and farm plan.'));
+      'The 15 largest seven-day inflows of the ' + DATA.rows.length + ' ranked protocols, each computed from the ' +
+      'protocol’s own TVL and seven-day change. Rows whose change is unreported count as flat and cannot appear ' +
+      'here. Click a row for its breakdown and farm plan.'));
 
     var losers = DATA.rows
       .filter(function (r) { return r.change_7d !== null && r.change_7d !== undefined && r.change_7d < 0; })
@@ -566,7 +563,7 @@
     app.appendChild(ctable);
   }
 
-  /* One protocol ------------------------------------------------------------- */
+  /* One protocol ---- */
 
   function meterRow(name, note, fraction, valueText, amber) {
     var row = el('div', 'break-row');
@@ -648,7 +645,9 @@
     var base = Math.round(row.tvl_usd * bd.category_multiple);
     var box = el('section', 'breakdown');
     box.appendChild(el('h2', 'section-title', 'How the value is built'));
-    box.appendChild(meterRow('Base value', 'TVL × category multiple ×' + bd.category_multiple, base / Math.max(1, row.implied_value_usd), formatUsd(base), false));
+    box.appendChild(meterRow('Base value', 'TVL × category multiple ×' + bd.category_multiple +
+      (bd.size_factor !== 1 ? ' (category ×' + bd.base_multiple + ', size ×' + bd.size_factor + ')' : ''),
+      base / Math.max(1, row.implied_value_usd), formatUsd(base), false));
     box.appendChild(meterRow('Momentum', '7d TVL change ' + formatPct(row.change_7d) + ', clamped and weighted', (bd.momentum_multiplier - 0.7) / 0.9, '×' + bd.momentum_multiplier.toFixed(2), false));
     box.appendChild(meterRow('Tokenless tenure', formatAge(row.age_days) + (bd.age_assumed ? ' (date unreported, assumed)' : ''), (bd.tenure_multiplier - 0.75) / 0.5, '×' + bd.tenure_multiplier.toFixed(2), true));
     box.appendChild(meterRow('Reach', row.chains.length + ' chain' + (row.chains.length === 1 ? '' : 's') + ' of distribution', (bd.reach_multiplier - 1) / 0.4, '×' + bd.reach_multiplier.toFixed(2), false));
@@ -676,7 +675,7 @@
     app.appendChild(plan);
   }
 
-  /* Methodology ---------------------------------------------------------------- */
+  /* Methodology ---- */
 
   function renderMethod() {
     app.textContent = '';
@@ -686,12 +685,11 @@
       '<h2>The accrued launch value model</h2>' +
       '<p>Every protocol in the snapshot that records no token — no market cap, no CoinGecko id, no symbol — ' +
       'is a launch that has not happened. The board ranks those protocols by one stated formula, computed by the ' +
-      'program from the snapshot’s own figures. Nothing is ranked by hand and no name is special-cased: run the same ' +
-      'program on a fresh snapshot and the board re-derives itself.</p>' +
+      'program from the snapshot’s own figures. Nothing is ranked by hand and no name is special-cased.</p>' +
       '<p class="formula">implied value = TVL × category multiple × momentum × tokenless tenure × reach</p>' +
       '<h2>The four factors</h2>' +
       '<ul>' +
-      '<li><strong>Category multiple.</strong> What a launched token in the protocol’s category is worth against the TVL behind it — calibrated from this snapshot itself, not asserted. For each category, the program takes every live protocol in it (one that already records a token) and divides its market cap by its TVL. Two guards run before a category is scored, because a snapshot’s samples can be thin: every ratio in the pool is first capped at the pool’s own 90th percentile, so one extreme ratio — a live protocol worth hundreds of times its TVL — cannot set a category’s price; and the category is then scored at the trimmed mean of its capped ratios — the middle three-fifths, the top and bottom fifths set aside, so the centre uses most of the sample without letting either tail price it — shrunk toward a prior table by how many live protocols stand behind it, with the thinner samples held hardest — a single live protocol must outvote twelve prior votes, and the prior’s weight eases back to eight as the sample grows — and the result is held between ×0.05 and ×0.60. A category with no live protocol in the snapshot keeps its prior multiple. The table below shows every multiple with the capped trimmed mean and the sample count it came from, and the line above it prints the cap itself, so the derivation can be checked against the snapshot. The multiples attach to categories, never to a protocol by name.</li>' +
+      '<li><strong>Category multiple.</strong> What a launched token in the protocol’s category is worth against the TVL behind it — calibrated from this snapshot itself, not asserted. For each category, the program takes every live protocol in it (one that already records a token) and divides its market cap by its TVL. Two guards run before a category is scored, because a snapshot’s samples can be thin: every ratio in the pool is first capped at the pool’s own 90th percentile, so one extreme ratio — a live protocol worth hundreds of times its TVL — cannot set a category’s price; and the category is then scored at the trimmed mean of its capped ratios — the middle three-fifths, the top and bottom fifths set aside, so the centre uses most of the sample without letting either tail price it — shrunk toward a prior table by how many live protocols stand behind it, with the thinner samples held hardest — a single live protocol must outvote twelve prior votes, and the prior’s weight eases back to eight as the sample grows — and the result is held between ×0.05 and ×0.60. A category with no live protocol in the snapshot keeps its prior multiple. Size then adjusts the multiple twice, because launched tokens trade at smaller market-cap/TVL ratios the larger they are: within the category, live protocols under $25M of TVL and those at or above it are centred separately, each band shrunk toward the category multiple; and the result is scaled by (TVL ÷ the live pool’s median TVL) raised to −0.4, so a protocol ten times the median size is scored at ×0.40 of its multiple and one a tenth the size at ×2.51, held between ×0.05 and ×0.60 again. Each protocol’s page shows its category multiple, its size factor and the multiple it was scored with. The table below shows every category multiple with its capped trimmed mean and sample count, and the line above it prints the cap itself, so the derivation can be checked. The multiples attach to categories, never to a protocol by name.</li>' +
       '<li><strong>Momentum.</strong> The seven-day TVL change, clamped to −50%…+100% and weighted at 0.6, so a doubling week lifts value by 60% and a halving week cuts it by 30%. Unreported change counts as flat.</li>' +
       '<li><strong>Tokenless tenure.</strong> How long the protocol has run at scale with no token, from the day DefiLlama began tracking it to the snapshot’s day. The credit rises from ×0.75 to ×1.25 over four years: value and users accrue to a launch the longer it is waited for. An unreported date is assumed at eighteen months and flagged on the protocol’s page.</li>' +
       '<li><strong>Reach.</strong> Each chain past the first adds 4%, up to ten extra chains: a launch is worth more with distribution already built.</li>' +
@@ -700,10 +698,10 @@
       '<p>The board covers every protocol on the snapshot’s watchlist — and goes well past it. The watchlist is a floor of ' +
       'large, tokenless protocols; the radar’s work is the long tail below it, ranked by the same formula. Set aside, and never ' +
       'ranked: centralised exchanges, versioned pools of a parent protocol, and wrapped or staked forms of an asset that already ' +
-      'trades — none of them can launch a first token of their own. One more line, drawn where the watchlist draws its own: at or ' +
-      'above the watchlist’s $50M floor, a protocol in a product category — a bridge, a liquid staking pool, a restaked asset, a ' +
-      'stablecoin wrapper — is a form of an asset that already trades (WBTC is Bitcoin on Ethereum, not a launch), so it is set ' +
-      'aside at that size; below the floor those categories are ranked, because no traded parent is established there and ' +
+      'trades — none of them can launch a first token of their own. The same line at product categories: at or ' +
+      'above the watchlist’s $50M floor, a bridge, a liquid staking pool, a restaked asset or a stablecoin wrapper ' +
+      'is a form of an asset that already trades (WBTC is Bitcoin on Ethereum, not a launch) and is set aside; below ' +
+      'the floor those categories are ranked, because no traded parent is established there and ' +
       'surfacing them early is the radar’s job. Protocols whose token already trades are shown apart, at the market’s own ' +
       'market cap, never at a model value.</p>' +
       '<h2>The signal score</h2>' +
@@ -718,16 +716,16 @@
       'works a second chain. A sharp seven-day move, up or down, adds its own clause to the weekly step. Every step states what ' +
       'it costs and how long it takes, and each protocol’s page totals the plan into a campaign line — the position, the fees ' +
       'all in and the weeks it runs — totalled from the same figures the steps quote, so the summary and the steps cannot disagree. ' +
-      'The wording varies from protocol to protocol — ' +
-      'the opening, the second action and the weekly rhythm are picked per protocol — so the plans do not read as one template ' +
-      'filled in hundreds of times, and a watchlist protocol, or one above $250M of TVL, carries an extra mid-campaign review step.</p>';
+      'The wording varies per protocol — ' +
+      'opening, second action and weekly rhythm are picked by it — so the plans do not read as one template ' +
+      'filled in hundreds of times; a watchlist protocol, or one above $250M of TVL, carries an extra mid-campaign review step.</p>';
     var title = el('h2', null, 'Category multiples — calibrated from this snapshot');
     box.appendChild(title);
     box.appendChild(el('p', null, DATA.model.calibration.method));
     var table = el('table');
     var hr = el('tr');
     hr.appendChild(el('th', null, 'Category'));
-    hr.appendChild(el('th', null, 'Multiple'));
+    hr.appendChild(el('th', null, 'Multiple (before size)'));
     hr.appendChild(el('th', null, 'Trimmed mean live mcap / TVL (capped)'));
     hr.appendChild(el('th', null, 'Live protocols'));
     table.appendChild(hr);
@@ -761,7 +759,7 @@
     app.appendChild(box);
   }
 
-  /* Boot ------------------------------------------------------------------------ */
+  /* Boot ---- */
 
   function renderApp() {
     var route = parseHash();

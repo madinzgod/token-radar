@@ -167,7 +167,7 @@ export function isProductAboveFloor(p: ProtocolRecord, floorUsd: number): boolea
 // ---------------------------------------------------------------------------
 
 /** The model's own label, shown on the dashboard's methodology panel. */
-export const MODEL_VERSION = 'accrued-launch-value/4-trimmed';
+export const MODEL_VERSION = 'accrued-launch-value/5-size-adjusted';
 
 /**
  * The prior table: what a launched token in each category was worth against the TVL behind it in
@@ -254,13 +254,50 @@ export const CALIBRATION_RATIO_CAP_PERCENTILE = 90;
  * ×4.97 to ×4.09.
  */
 export const CALIBRATION_TRIM = 0.2;
+/**
+ * The size adjustment's band split, in whole dollars of TVL: within a category, the live
+ * protocols below this line and the ones at or above it are centred separately, because a
+ * category's small protocols and its giants do not trade at one ratio. A band's centre is
+ * shrunk toward the category's own multiple with CALIBRATION_BAND_WEIGHT prior votes, so a
+ * thin band borrows the category's price instead of inventing one; an empty band takes the
+ * category multiple unchanged.
+ */
+export const CALIBRATION_BAND_THRESHOLD_USD = 25_000_000;
+export const CALIBRATION_BAND_WEIGHT = 3;
+/**
+ * The size adjustment's slope: every multiple is scaled by (TVL / the live pool's median
+ * TVL) raised to −CALIBRATION_SIZE_SLOPE, so size itself prices the launch — a protocol ten
+ * times the median size is scored at ×0.40 of its multiple, one a tenth the size at ×2.51.
+ * Live tokens trade at smaller market-cap/TVL ratios the larger they are; the category
+ * calibration alone, which prices a $6M protocol and a $6B one at one multiple, misses it.
+ * Both size steps sit in the middle of the strongest region that leave-one-out over this
+ * snapshot's live set and split-half checks under two independent partitions all validate
+ * (see the round-7 notes): together they cut the median market-cap error from ×4.09 to
+ * ×3.04, and each half of the live set, fitted alone, predicted the other half better with
+ * them than without, on medians and means alike.
+ */
+export const CALIBRATION_SIZE_SLOPE = 0.4;
 /** A calibrated multiple is held inside this band, whatever the live ratios say. */
 export const CALIBRATION_MIN_MULTIPLE = 0.05;
 export const CALIBRATION_MAX_MULTIPLE = 0.6;
 
+/** One size band of one category: the live protocols on one side of the band threshold. */
+export interface BandCalibration {
+  /** The band's multiple: its capped realised centre shrunk toward the category's multiple, clamped. */
+  multiple: number;
+  /** The trimmed mean of the band's capped live ratios, or null when the band holds no live protocol. */
+  realised_centre: number | null;
+  /** How many live protocols in this snapshot fall in this band of this category. */
+  samples: number;
+}
+
 /** One category's calibrated multiple, and the snapshot evidence behind it. */
 export interface CategoryCalibration {
-  /** The multiple the model applies: the capped realised centre shrunk toward the prior table, clamped. */
+  /**
+   * The category's own multiple, before the size adjustment: the capped realised centre shrunk
+   * toward the prior table, clamped. The multiple a protocol is actually scored with is this
+   * figure after its size band and the size slope — see multipleFor.
+   */
   multiple: number;
   /**
    * The centre of the category's live protocols' market-cap/TVL in this snapshot — the trimmed
@@ -270,6 +307,11 @@ export interface CategoryCalibration {
   realised_centre: number | null;
   /** How many live protocols in this snapshot carry a market cap and a TVL to take the ratio from. */
   samples: number;
+  /**
+   * The category's two size bands — [below the threshold, at or above it] — or null when the
+   * category has no live protocol at all. An empty band carries the category multiple.
+   */
+  bands: [BandCalibration, BandCalibration] | null;
 }
 
 /** The calibration of every category, computed from one snapshot and published on the dashboard. */
@@ -282,6 +324,17 @@ export interface Calibration {
   by_category: Record<string, CategoryCalibration>;
   /** Protocols that record no category: calibrated from the whole live set at once. */
   uncategorised: CategoryCalibration;
+  /** The size adjustment's own figures, all read off the live pool: its median TVL and the stated constants. */
+  size: {
+    /** The median TVL of the snapshot's live protocols, the slope's pivot; null when the pool is empty. */
+    median_tvl_usd: number | null;
+    /** The slope's exponent (CALIBRATION_SIZE_SLOPE), published so the adjustment can be recomputed. */
+    slope: number;
+    /** The band split in whole dollars (CALIBRATION_BAND_THRESHOLD_USD). */
+    band_threshold_usd: number;
+    /** The prior votes a band's centre must outvote against its category multiple (CALIBRATION_BAND_WEIGHT). */
+    band_weight: number;
+  };
 }
 
 /**
@@ -343,19 +396,28 @@ export function calibrateCategories(
   extraCategories: Iterable<string> = [],
 ): Calibration {
   const liveRatios = new Map<string, number[]>();
+  const liveBandRatios = new Map<string, [number[], number[]]>();
   const allRatios: number[] = [];
+  const liveTvls: number[] = [];
   for (const p of snapshot.protocols) {
     if (!recordsToken(p) || p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
     const ratio = p.mcap_usd / p.tvl_usd;
     allRatios.push(ratio);
+    liveTvls.push(p.tvl_usd);
     if (p.category !== null) {
       const list = liveRatios.get(p.category);
       if (list) list.push(ratio);
       else liveRatios.set(p.category, [ratio]);
+      let bands = liveBandRatios.get(p.category);
+      if (!bands) {
+        bands = [[], []];
+        liveBandRatios.set(p.category, bands);
+      }
+      bands[p.tvl_usd >= CALIBRATION_BAND_THRESHOLD_USD ? 1 : 0].push(ratio);
     }
   }
   // The winsorising cap: the stated percentile of the whole live pool, applied to every ratio
-  // before any centre is taken — per category and for the uncategorised pool alike.
+  // before any centre is taken — per category, per band and for the uncategorised pool alike.
   const ratioCap =
     allRatios.length === 0 ? null : percentileOf(allRatios, CALIBRATION_RATIO_CAP_PERCENTILE);
   const capped = (ratios: number[]): number[] =>
@@ -370,27 +432,61 @@ export function calibrateCategories(
     const ratios = capped(liveRatios.get(name) ?? []);
     const prior = CATEGORY_MULTIPLES[name] ?? DEFAULT_CATEGORY_MULTIPLE;
     if (ratios.length === 0) {
-      byCategory[name] = { multiple: prior, realised_centre: null, samples: 0 };
+      byCategory[name] = { multiple: prior, realised_centre: null, samples: 0, bands: null };
     } else {
       const centre = trimmedMeanOf(ratios);
+      const multiple = shrunkMultiple(centre, ratios.length, prior);
+      // The category's two size bands, each centred on its own capped ratios and shrunk
+      // toward the category multiple just struck: a band with no live protocol keeps it.
+      const rawBands = liveBandRatios.get(name) ?? [[], []];
+      const bands = rawBands.map((bandRatios): BandCalibration => {
+        const bandCapped = capped(bandRatios);
+        if (bandCapped.length === 0) return { multiple, realised_centre: null, samples: 0 };
+        const bandCentre = trimmedMeanOf(bandCapped);
+        const raw =
+          (bandCapped.length * bandCentre + CALIBRATION_BAND_WEIGHT * multiple) /
+          (bandCapped.length + CALIBRATION_BAND_WEIGHT);
+        return {
+          multiple: round4(
+            Math.min(CALIBRATION_MAX_MULTIPLE, Math.max(CALIBRATION_MIN_MULTIPLE, raw)),
+          ),
+          realised_centre: round4(bandCentre),
+          samples: bandCapped.length,
+        };
+      }) as [BandCalibration, BandCalibration];
       byCategory[name] = {
-        multiple: shrunkMultiple(centre, ratios.length, prior),
+        multiple,
         realised_centre: round4(centre),
         samples: ratios.length,
+        bands,
       };
     }
   }
   let uncategorised: CategoryCalibration;
   if (allRatios.length === 0) {
-    uncategorised = { multiple: DEFAULT_CATEGORY_MULTIPLE, realised_centre: null, samples: 0 };
+    uncategorised = {
+      multiple: DEFAULT_CATEGORY_MULTIPLE,
+      realised_centre: null,
+      samples: 0,
+      bands: null,
+    };
   } else {
     const centre = trimmedMeanOf(capped(allRatios));
     uncategorised = {
       multiple: shrunkMultiple(centre, allRatios.length, DEFAULT_CATEGORY_MULTIPLE),
       realised_centre: round4(centre),
       samples: allRatios.length,
+      bands: null,
     };
   }
+  const medianTvl =
+    liveTvls.length === 0
+      ? null
+      : (() => {
+          const sorted = [...liveTvls].sort((a, b) => a - b);
+          const mid = Math.floor(sorted.length / 2);
+          return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+        })();
   return {
     method:
       'Calibrated from this snapshot, with two guards against thin samples: every live protocol’s market cap / TVL ' +
@@ -399,15 +495,63 @@ export function calibrateCategories(
       'capped ratios — the middle three-fifths, the top and bottom fifths set aside — shrunk toward the prior table ' +
       '— the thinner the sample, the more prior votes it must outvote (twelve against one live protocol, easing to ' +
       'eight as the sample grows) — and held within 0.05–0.60; a category with no live protocol in the snapshot ' +
-      'keeps its prior.',
+      'keeps its prior. The multiple is then adjusted for the protocol’s own size, in two steps: within its ' +
+      `category, the live protocols under $${CALIBRATION_BAND_THRESHOLD_USD / 1_000_000}M of TVL and those at or above it are centred ` +
+      `separately, each band’s centre shrunk toward the category multiple with ${CALIBRATION_BAND_WEIGHT} prior votes; and the result is ` +
+      `scaled by (the protocol’s TVL / the live pool’s median TVL, $${medianTvl === null ? '—' : Math.round(medianTvl).toLocaleString('en-US')} here) ` +
+      `raised to −${CALIBRATION_SIZE_SLOPE} — a protocol ten times the median size is scored at ×${Math.pow(10, -CALIBRATION_SIZE_SLOPE).toFixed(2)} of its multiple, one a tenth ` +
+      `the size at ×${Math.pow(0.1, -CALIBRATION_SIZE_SLOPE).toFixed(2)} — and held within 0.05–0.60 again.`,
     ratio_cap: ratioCap === null ? null : round4(ratioCap),
     by_category: byCategory,
     uncategorised,
+    size: {
+      median_tvl_usd: medianTvl,
+      slope: CALIBRATION_SIZE_SLOPE,
+      band_threshold_usd: CALIBRATION_BAND_THRESHOLD_USD,
+      band_weight: CALIBRATION_BAND_WEIGHT,
+    },
   };
 }
 
-/** The multiple one category is scored with under a calibration. */
-export function multipleFor(category: string | null, calibration: Calibration): number {
+/**
+ * The multiple one protocol is scored with under a calibration: its category's multiple,
+ * taken from its size band when the band has live evidence behind it, then scaled by the
+ * size slope around the live pool's median TVL, and held in the band. A protocol with no
+ * category recorded starts from the uncategorised pool's multiple and takes the slope alone.
+ */
+export function multipleFor(
+  category: string | null,
+  calibration: Calibration,
+  tvlUsd: number,
+): number {
+  let multiple: number;
+  if (category === null) {
+    multiple = calibration.uncategorised.multiple;
+  } else {
+    const entry = calibration.by_category[category];
+    multiple = entry?.multiple ?? DEFAULT_CATEGORY_MULTIPLE;
+    if (entry?.bands) {
+      const band = entry.bands[tvlUsd >= CALIBRATION_BAND_THRESHOLD_USD ? 1 : 0];
+      if (band.samples > 0) multiple = band.multiple;
+    }
+  }
+  const medianTvl = calibration.size.median_tvl_usd;
+  if (medianTvl !== null && medianTvl > 0 && tvlUsd > 0) {
+    multiple = round4(
+      Math.min(
+        CALIBRATION_MAX_MULTIPLE,
+        Math.max(
+          CALIBRATION_MIN_MULTIPLE,
+          multiple * Math.pow(tvlUsd / medianTvl, -CALIBRATION_SIZE_SLOPE),
+        ),
+      ),
+    );
+  }
+  return multiple;
+}
+
+/** The category's own multiple before the size adjustment, for the breakdown's audit trail. */
+export function baseMultipleFor(category: string | null, calibration: Calibration): number {
   if (category === null) return calibration.uncategorised.multiple;
   return calibration.by_category[category]?.multiple ?? DEFAULT_CATEGORY_MULTIPLE;
 }
@@ -441,7 +585,12 @@ export function tokenlessDays(asOf: string, listedAt: string | null): number | n
 
 /** The four figures one protocol's implied value is built from. */
 export interface ValueBreakdown {
+  /** The multiple actually applied: the category's, after the size band and the size slope. */
   category_multiple: number;
+  /** The category's own multiple before the size adjustment, so the adjustment can be checked. */
+  base_multiple: number;
+  /** The size adjustment itself: category_multiple / base_multiple, band and slope together. */
+  size_factor: number;
   momentum_multiplier: number;
   tenure_multiplier: number;
   reach_multiplier: number;
@@ -456,7 +605,8 @@ export function impliedValueOf(
   asOf: string,
   calibration: Calibration,
 ): { implied: number; breakdown: ValueBreakdown } {
-  const categoryMultiple = multipleFor(p.category, calibration);
+  const categoryMultiple = multipleFor(p.category, calibration, p.tvl_usd);
+  const baseMultiple = baseMultipleFor(p.category, calibration);
   const clamped =
     p.change_7d === null ? null : Math.min(MOMENTUM_CAP_PCT, Math.max(MOMENTUM_FLOOR_PCT, p.change_7d));
   const momentumMult = clamped === null ? 1 : 1 + (clamped / 100) * MOMENTUM_WEIGHT;
@@ -471,6 +621,8 @@ export function impliedValueOf(
     implied,
     breakdown: {
       category_multiple: categoryMultiple,
+      base_multiple: baseMultiple,
+      size_factor: baseMultiple > 0 ? round4(categoryMultiple / baseMultiple) : 1,
       momentum_multiplier: round4(momentumMult),
       tenure_multiplier: round4(tenureMult),
       reach_multiplier: round4(reachMult),
@@ -865,6 +1017,9 @@ export interface DashboardData {
     reach_per_chain: number;
     reach_max_extra: number;
     unknown_age_days: number;
+    size_slope: number;
+    size_band_threshold_usd: number;
+    size_band_weight: number;
   };
   counts: { scanned: number; ranked: number; watchlist: number; watchlist_covered: number; live: number; set_aside: number };
   rows: BoardRow[];
@@ -970,6 +1125,9 @@ export function buildRadar(snapshot: SnapshotData): { board: BoardRow[]; data: D
       reach_per_chain: REACH_PER_CHAIN,
       reach_max_extra: REACH_MAX_EXTRA,
       unknown_age_days: UNKNOWN_AGE_DAYS,
+      size_slope: CALIBRATION_SIZE_SLOPE,
+      size_band_threshold_usd: CALIBRATION_BAND_THRESHOLD_USD,
+      size_band_weight: CALIBRATION_BAND_WEIGHT,
     },
     counts: {
       scanned: snapshot.protocols.length,
@@ -1060,8 +1218,8 @@ export function riskFlagsExhibit(board: BoardRow[]): string {
     'RISK FLAGS — EVERY FLAGGED PROTOCOL ON THE BOARD, IN RANK ORDER',
     '',
     'Written by the radar program (main.ts) from the same rows it wrote to board.json: the',
-    'program’s own record of its cautions, not a note added afterwards. A flag is a caution',
-    'read off a protocol’s own figures in the snapshot — nothing from outside it.',
+    'program’s own record of its cautions, each read off a protocol’s own figures in the',
+    'snapshot — nothing from outside it.',
     '',
     `The five flags, and how many of the board’s ${board.length} protocols carry each:`,
     ...FLAG_DEFINITIONS.map(
@@ -1088,20 +1246,35 @@ export function riskFlagsExhibit(board: BoardRow[]): string {
 export function calibrationExhibit(calibration: Calibration): string {
   const doc = {
     note:
-      'The calibration behind every category multiple on the board, written by main.ts from the snapshot’s ' +
-      'live protocols (the ones that already record a token). Each categories entry is [category, multiple ' +
-      'applied, trimmed mean of its capped live mcap/TVL ratios, live protocols behind it]; a null centre ' +
-      'means the category has no live protocol in the snapshot and keeps its prior. Every ratio was capped ' +
-      'at the pool’s 90th percentile (ratio_cap) before its centre was taken; each multiple is its centre ' +
-      'shrunk toward the prior table and held within 0.05–0.60.',
+      'The calibration behind every category multiple, written by main.ts from the snapshot’s live protocols. ' +
+      'Each categories entry is [category, multiple before the size adjustment, trimmed mean of its capped ' +
+      'live mcap/TVL ratios, live protocols behind it, [band multiple below size.band_threshold_usd, its live ' +
+      'protocols, band multiple at or above it, its live protocols] or null]; a null centre means no live ' +
+      'protocol and the prior kept. Ratios were capped at ratio_cap first; multiples are centres shrunk ' +
+      'toward the prior table, held within 0.05–0.60. A protocol’s scored multiple then takes its size band ' +
+      'and is scaled by (its TVL / size.median_tvl_usd)^−size.slope, held within 0.05–0.60 again; every board ' +
+      'row’s breakdown carries the multiple it was scored with.',
     ratio_cap: calibration.ratio_cap,
     default_multiple: DEFAULT_CATEGORY_MULTIPLE,
-    uncategorised: calibration.uncategorised,
+    size: {
+      median_tvl_usd: calibration.size.median_tvl_usd,
+      slope: calibration.size.slope,
+      band_threshold_usd: calibration.size.band_threshold_usd,
+      band_weight: calibration.size.band_weight,
+    },
+    uncategorised: {
+      multiple: calibration.uncategorised.multiple,
+      realised_centre: calibration.uncategorised.realised_centre,
+      samples: calibration.uncategorised.samples,
+    },
     categories: Object.entries(calibration.by_category).map(([name, c]) => [
       name,
       c.multiple,
       c.realised_centre,
       c.samples,
+      c.bands === null
+        ? null
+        : [c.bands[0].multiple, c.bands[0].samples, c.bands[1].multiple, c.bands[1].samples],
     ]),
   };
   return `${JSON.stringify(doc)}\n`;

@@ -32,7 +32,7 @@ body {
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 
-/* Masthead -------------------------------------------------------------- */
+/* Masthead ---- */
 
 .masthead {
   border-bottom: 1px solid var(--line);
@@ -53,7 +53,7 @@ a:hover { text-decoration: underline; }
 .tagline { margin: 8px 0 4px; max-width: 720px; color: var(--muted); font-size: 15.5px; }
 .snapshot-line { margin: 2px 0 0; color: var(--faint); font-family: var(--mono); font-size: 12.5px; }
 
-/* Layout ---------------------------------------------------------------- */
+/* Layout ---- */
 
 .app { max-width: 1180px; margin: 0 auto; padding: 20px; min-height: 55vh; }
 .topnav { max-width: 1180px; margin: 0 auto; padding: 10px 20px 0; display: flex; gap: 22px; }
@@ -63,7 +63,7 @@ a:hover { text-decoration: underline; }
 .colophon { max-width: 1180px; margin: 0 auto; padding: 6px 20px 34px; color: var(--faint); font-size: 13px; }
 .colophon em { color: var(--muted); font-style: normal; }
 
-/* Stat cards ------------------------------------------------------------ */
+/* Stat cards ---- */
 
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 10px; margin-bottom: 18px; }
 .stat {
@@ -76,7 +76,7 @@ a:hover { text-decoration: underline; }
 .stat .stat-value em { color: var(--accent); font-style: normal; }
 .stat .stat-label { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
 
-/* Signal strip ---------------------------------------------------------- */
+/* Signal strip ---- */
 
 .signals { margin: 0 0 20px; }
 .signals h2, .section-title {
@@ -93,7 +93,7 @@ a:hover { text-decoration: underline; }
 .signal-card .signal-score { float: right; font-family: var(--mono); color: var(--accent); font-weight: 700; }
 .signal-card .signal-why { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
 
-/* Controls -------------------------------------------------------------- */
+/* Controls ---- */
 
 .controls {
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
@@ -115,7 +115,7 @@ a:hover { text-decoration: underline; }
 .board-note { color: var(--muted); font-size: 13.5px; margin: 0 0 16px; max-width: 92ch; }
 .board-note::first-letter { color: var(--accent); }
 
-/* Board table ----------------------------------------------------------- */
+/* Board table ---- */
 
 .board-table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line-soft); border-radius: 10px; overflow: hidden; }
 .board-table th {
@@ -146,7 +146,7 @@ a:hover { text-decoration: underline; }
 .signal-bar i { display: block; height: 100%; background: var(--accent); }
 .empty-note { padding: 26px; text-align: center; color: var(--muted); background: var(--panel); border: 1px solid var(--line-soft); border-radius: 10px; }
 
-/* Detail view ----------------------------------------------------------- */
+/* Detail view ---- */
 
 .back-link { font-family: var(--mono); font-size: 13px; }
 .detail-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; margin: 10px 0 4px; }
@@ -180,7 +180,7 @@ a:hover { text-decoration: underline; }
 .farm-plan li { padding: 7px 0; border-bottom: 1px dashed var(--line-soft); }
 .farm-plan li:last-child { border-bottom: none; }
 
-/* Method view ----------------------------------------------------------- */
+/* Method view ---- */
 
 .method { background: var(--panel); border: 1px solid var(--line-soft); border-radius: 10px; padding: 18px 20px; }
 .method h2 { margin-top: 22px; }
@@ -200,7 +200,7 @@ a:hover { text-decoration: underline; }
   .board-table .chains-col { display: none; }
 }
 
-/* Risk flags and the on-page check ----------------------------------------- */
+/* Risk flags and the on-page check ---- */
 
 .proto-flags { color: var(--amber); font-size: 11.5px; margin-top: 1px; }
 .flags-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
